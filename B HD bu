@@ -1,0 +1,348 @@
+He revisado a fondo el script (8471 líneas) para entender dónde engancha cada pieza: `load_exposicion`, `_equiv_exposicion_all()`, `EMPRESAS_HOJA`/`load_empresa_hoja`, `load_holdings`/`_factor_peru_all`, y el flujo del dashboard FEN (`_generar_fen_chart` → `build_fen_table_data` → `export_html_fen`). Te dejo el análisis y los bloques exactos, organizados por pedido. Son varios cambios interdependientes, así que primero te explico el diagnóstico y luego el código a pegar vía Ctrl+F.
+
+## Diagnóstico rápido (por qué "Nexa US" no tuvo efecto)
+
+`load_holdings` lee tu fila `Nexa US / 0.75 / Perú` y arma `_factor_peru_all["Nexa US"] = 0.75` — pero ese factor solo se aplica si `"Nexa US"` existe como **key** dentro de `exp` (el diccionario de AUM por emisor canónico). El problema es que `exp` nunca tiene esa key: `load_exposicion()` solo reconoce nombres que calzan contra `EMPRESAS_CANONICAS` o `EQUIV_EMPRESAS_EXPOSICION`, y "Nexa US" no está en ninguno de los dos — su fila se descarta silenciosamente (`df.dropna(subset=["empresa"])`). Por eso el factor Perú/Brasil nunca se multiplicó por nada.
+
+La buena noticia: ya existe en tu script la función `_equiv_exposicion_all()` (línea 3237) que unifica **todos** los alias de los 4 sectores + `EMPRESAS_HOJA`. Es exactamente la pieza para estandarizar esto de una vez por todas.
+
+---
+
+## 1) Prerrequisitos de configuración
+
+### 1.1 — Agregar "Nexa US" como alias de hoja propia (resuelve la excepción Nexa US Y además registra el alias globalmente)
+
+**Buscar:**
+```python
+    {"hoja": "El Comercio",  "empresa": "El Comercio", "sector": SECTOR_COMUNIC,   "exp": ["El Comercio"]},
+]
+```
+**Reemplazar con:**
+```python
+    {"hoja": "El Comercio",  "empresa": "El Comercio", "sector": SECTOR_COMUNIC,   "exp": ["El Comercio"]},
+    # --- EXCEPCIÓN: "Nexa US" es el instrumento/emisor que aparece en Valorización,
+    # pero el footprint físico real es el de "Nexa Resources Perú" (ya canónico en
+    # EMPRESAS_CANONICAS/producción). Esta hoja ("66. Nexa US") es la EXCEPCIÓN: en
+    # vez de leer BD Mineria.xlsm para este emisor, se lee directo del Excel principal,
+    # igual que cualquier empresa-hoja. "Nexa US" en "exp" hace que TODO el script
+    # (vía _equiv_exposicion_all) resuelva ese nombre a "Nexa Resources Perú".
+    {"hoja": "Nexa US",      "empresa": "Nexa Resources Perú", "sector": SECTOR_MINERIA,
+     "exp": ["Nexa US"]},
+    # TODO: agrega aquí tus propias hojas para Laureate y Falabella Perú cuando las
+    # subas al Excel, usando EXACTAMENTE estos nombres de "empresa" (deben calzar
+    # con los nombres usados en EPU_COMPONENTES más abajo):
+    # {"hoja": "Laureate",        "empresa": "Laureate",        "sector": SECTOR_EDU,    "exp": ["Laureate"]},
+    # {"hoja": "Falabella Peru",  "empresa": "Falabella Perú",  "sector": SECTOR_CONSUMO,"exp": ["Falabella Perú", "Falabella Peru"]},
+]
+```
+
+⚠️ Importante: como "Nexa US" queda registrado SOLO en `EMPRESAS_HOJA` (no en `EQUIV_EMPRESAS_EXPOSICION` global), su AUM se captura una única vez a través del flujo de "empresas-hoja" (línea ~8295, `load_exposicion_sector(..., equiv_hoja, ...)`) y no se duplica con el flujo normal de Minería.
+
+### 1.2 — Registrar "Southern" en el universo de Minería (prerrequisito para EPU)
+
+Southern hoy **no existe en ningún lado del script** (ni en `EQUIV_EMPRESAS_PRODUCCION` ni en `EMPRESAS_CANONICAS`), así que no tiene distritos ni activos físicos que repartir para el EPU. Debes agregarlo tú mismo con el nombre legal exacto como aparece en tu `BD Mineria.xlsm` (columna titular). Ejemplo (ajusta el nombre legal):
+
+**Buscar:**
+```python
+    "HUDBAY PERU S.A.C.": "Hudbay",
+}
+```
+**Reemplazar con:**
+```python
+    "HUDBAY PERU S.A.C.": "Hudbay",
+    "SOUTHERN PERU COPPER CORPORATION SUCURSAL DEL PERU": "Southern",  # TODO: verifica el nombre legal exacto en BD Mineria.xlsm
+}
+```
+**Buscar:**
+```python
+EMPRESAS_CANONICAS = ["Buenaventura", "Volcan", "Minsur", "Nexa Resources Perú",
+                      "Hochschild", "Cerro Verde", "Hudbay", "Marcobre"]
+```
+**Reemplazar con:**
+```python
+EMPRESAS_CANONICAS = ["Buenaventura", "Volcan", "Minsur", "Nexa Resources Perú",
+                      "Hochschild", "Cerro Verde", "Hudbay", "Marcobre", "Southern"]
+```
+Como `FORZAR_SCORE_SIN_EXPOSICION = True`, si Southern no tiene AUM directo en Valorización igual aparecerá con sus distritos (AUM=0 en el dashboard normal, que es correcto — Integra no tiene exposición directa a Southern, solo vía EPU).
+
+---
+
+## 2) Estandarizar el factor Perú de Holdings contra CUALQUIER alias (fix general, para Nexa US y futuros casos)
+
+**Buscar:**
+```python
+    _factor_peru_all = {}
+    for _h in _holdings_all:
+        if _h.get("es_peru", True):
+            _factor_peru_all[_h["emisor"]] = _factor_peru_all.get(_h["emisor"], 0.0) + _h["factor"]
+```
+**Reemplazar con:**
+```python
+    # Canonicaliza el 'Emisor' de Holdings contra TODOS los alias de exposición ya
+    # conocidos (EQUIV_* de cada sector + nombres declarados en EMPRESAS_HOJA), vía
+    # _equiv_exposicion_all(). Así, una fila de Holdings puede declararse con el
+    # nombre del INSTRUMENTO/emisor tal como aparece en Valorización (p.ej. "Nexa
+    # US") y el factor igual se aplicará sobre el nombre CANÓNICO ("Nexa Resources
+    # Perú") que usan exp / exp_hoja / exp_util / exp_cons. Si el emisor de Holdings
+    # YA es un nombre canónico (p.ej. un banco), se mapea a sí mismo y no cambia nada.
+    _eq_all_norm = {norm(k): v for k, v in _equiv_exposicion_all().items()}
+    def _canon_holding(nombre):
+        return _eq_all_norm.get(norm(nombre), nombre)
+
+    _factor_peru_all = {}
+    for _h in _holdings_all:
+        if _h.get("es_peru", True):
+            _e_can = _canon_holding(_h["emisor"])
+            _factor_peru_all[_e_can] = _factor_peru_all.get(_e_can, 0.0) + _h["factor"]
+            if _e_can != _h["emisor"]:
+                log(f"Holdings: emisor '{_h['emisor']}' resuelto a canónico "
+                    f"'{_e_can}' para el factor Perú.")
+```
+Con esto, tu fila `Nexa US | 0.75 | Perú` y `Nexa US | 0.25 | Brasil` finalmente sí reducirán el AUM de "Nexa Resources Perú" al 75% en todos los dashboards donde aparece (sea en el flujo de Minería o en el de empresas-hoja).
+
+---
+
+## 3) Excepción EPU (solo dashboard FEN)
+
+Esto necesita una pieza nueva (no es un simple find/replace de una línea existente). Va en dos partes: config + función, y el enganche dentro de `_generar_fen_chart` (el único lugar donde se genera el HTML "FEN_Impacto").
+
+### 3.1 — Config nueva
+
+**Buscar:**
+```python
+HOLDINGS_SHEET_HINTS = ["Holdings", "Holding"]
+```
+**Reemplazar con:**
+```python
+HOLDINGS_SHEET_HINTS = ["Holdings", "Holding"]
+
+# ==============================================================================
+# EXCEPCIÓN EPU (ETF Perú) — SOLO para el dashboard FEN, no toca el resto.
+# ==============================================================================
+EPU_ISIN = "US4642898427"
+# % de reparto del AUM del EPU entre sus principales subyacentes peruanos.
+# Las keys deben calzar EXACTO con el nombre canónico usado en 'districts'
+# (el mismo que EMPRESAS_CANONICAS / EMPRESAS_HOJA / Holdings ya usan).
+EPU_COMPONENTES = {
+    "Credicorp":     0.2646,
+    "Southern":      0.2035,
+    "Ferreycorp":    0.0336,
+    "Buenaventura":  0.0326,
+    "Hochschild":    0.0321,
+    "IFS":           0.0313,
+    "Falabella Perú":0.0293,
+    "Laureate":      0.0283,
+    "Volcan":        0.0275,   # OJO: tu universo usa "Volcan" (sin tilde), no "Volcán"
+    "Cerro Verde":   0.0271,
+}
+
+
+def _detectar_epu(risk_path, sheet_val):
+    """Busca dinámicamente (fila-header ~3) las columnas 'CODIGO_ISIN' y
+    'Nombre (G&P)' en 'Valorización de Instrumentos', suma VALOR_VECTOR_LOCAL
+    de TODAS las filas cuyo ISIN == EPU_ISIN, y devuelve
+    (aum_total, nombre_detectado, clase_renta) o (0.0, None, None) si no se halla.
+    'nombre_detectado' queda etiquetado/loggeado como 'EPU' para el resto del script."""
+    raw = pd.read_excel(risk_path, sheet_name=sheet_val, header=None)
+    hdr_row, _ = detect_header_row(
+        raw, ["Nombre (G&P)", "VALOR_VECTOR_LOCAL", "CODIGO_ISIN"], max_scan=10)
+    df = pd.read_excel(risk_path, sheet_name=sheet_val, header=hdr_row).dropna(how="all")
+    spec = {
+        "nombre": (["Nombre (G&P)", "Nombre G P", "Nombre"], None),
+        "valor":  (["VALOR_VECTOR_LOCAL", "VALOR VECTOR LOCAL"], "K"),
+        "isin":   (["CODIGO_ISIN", "CODIGO ISIN", "ISIN"], None),
+        "clase":  (["TIPO_RENTA", "TIPO RENTA", "Tipo Renta"], None),
+    }
+    try:
+        cols = resolve_columns(df.columns, spec)
+    except SystemExit:
+        log("[EPU] No se encontró la columna 'CODIGO_ISIN' en 'Valorización de "
+            "Instrumentos'; se omite la excepción EPU.", "WARN")
+        return 0.0, None, None
+    df = df.rename(columns={cols["nombre"]: "nombre", cols["valor"]: "valor",
+                            cols["isin"]: "isin", cols["clase"]: "clase"})
+    df["isin_n"] = df["isin"].astype(str).str.strip().str.upper()
+    df["valor"] = pd.to_numeric(df["valor"], errors="coerce").fillna(0.0)
+    sub = df[df["isin_n"] == EPU_ISIN.upper()]
+    if sub.empty:
+        log(f"[EPU] No se encontró ninguna fila con CODIGO_ISIN={EPU_ISIN} en "
+            f"'{sheet_val}'.", "WARN")
+        return 0.0, None, None
+    aum = float(sub["valor"].sum())
+    nombre = str(sub["nombre"].iloc[0]).strip()
+    clase_raw = str(sub["clase"].iloc[0]) if "clase" in sub.columns else ""
+    clase = "RENTA VARIABLE" if "VARIABLE" in norm(clase_raw) else (
+            "RENTA FIJA" if "FIJA" in norm(clase_raw) else "RENTA VARIABLE")
+    log(f"[EPU] ISIN {EPU_ISIN} detectado -> Nombre (G&P)='{nombre}' "
+        f"(etiquetado internamente como 'EPU'). AUM=S/ {aum:,.0f} | clase={clase}.")
+    return aum, nombre, clase
+
+
+def _construir_epu_para_fen(districts, aum_epu):
+    """Devuelve una COPIA de 'districts' con un aporte sintético 'EPU' agregado en
+    cada distrito donde participe alguno de EPU_COMPONENTES. El AUM se reparte:
+    aum_epu * peso_del_componente * (peso_score del componente en ESE distrito /
+    peso_score total del componente en TODOS sus distritos) — así funciona también
+    para componentes con AUM directo = 0 pero con huella física (p.ej. Southern).
+    La 'cantidad de Activos Físicos' de EPU en cada distrito es la suma literal de
+    los activos de los componentes presentes ahí (no se pondera ni se reparte)."""
+    if aum_epu <= 0:
+        return districts
+    comp_norm = {norm(k): (k, v) for k, v in EPU_COMPONENTES.items()}
+    # 1) peso_score total por componente, sumando TODOS los distritos
+    total_peso = {k: 0.0 for k in EPU_COMPONENTES}
+    for d in districts:
+        for a in d.get("aportes", []):
+            hit = comp_norm.get(norm(a["emisor"]))
+            if hit:
+                k, _ = hit
+                total_peso[k] += a.get("peso_score", 0.0) or 0.0
+    faltantes = [k for k, v in total_peso.items() if v <= 0]
+    if faltantes:
+        log(f"[EPU] Sin huella física detectada para: {faltantes}. Revisa que estén "
+            f"en EMPRESAS_CANONICAS/EMPRESAS_HOJA/Holdings con ese nombre exacto.",
+            "WARN")
+
+    nuevos = []
+    for d in districts:
+        d2 = dict(d)
+        aportes2 = list(d.get("aportes", []))
+        monto_epu, activos_epu, peso_epu = 0.0, [], 0.0
+        for a in d.get("aportes", []):
+            hit = comp_norm.get(norm(a["emisor"]))
+            if not hit:
+                continue
+            k, pct = hit
+            tp = total_peso.get(k, 0.0)
+            share = (a.get("peso_score", 0.0) / tp) if tp > 0 else 0.0
+            monto_epu += aum_epu * pct * share
+            peso_epu += aum_epu * pct * share
+            activos_epu += list(a.get("activos", []))  # suma literal, sin ponderar
+        if monto_epu > 0 or activos_epu:
+            aportes2.append({
+                "emisor": "EPU", "sector": "EPU",
+                "monto": round(monto_epu, 2), "peso_score": round(peso_epu, 2),
+                "activos": activos_epu,
+            })
+            d2["aportes"] = aportes2
+            d2["empresas"] = dict(d.get("empresas", {}))
+            d2["empresas"]["EPU"] = d2["empresas"].get("EPU", 0.0) + round(monto_epu, 2)
+        nuevos.append(d2)
+    return nuevos
+```
+
+### 3.2 — Enganchar SOLO en el dashboard FEN
+
+**Buscar:**
+```python
+def _generar_fen_chart(risk_path, out_dir, districts, exp_clase, aum_cartera,
+                       emp_sector, geojson, scores, stamp):
+    """Wrapper aditivo: carga FEN_Apoyo y genera los dos charts nuevos.
+    Si algo falla, imprime warning y NO interrumpe el proceso principal."""
+    try:
+        fen_dep, categorias, region_dep = load_fen_apoyo(risk_path)
+        if not fen_dep:
+            return
+        activos_fisicos_fen = _activos_fisicos_por_region_fen(risk_path)
+        tabla_fen = build_fen_table_data(
+            districts, fen_dep, categorias, exp_clase)
+```
+**Reemplazar con:**
+```python
+def _generar_fen_chart(risk_path, out_dir, districts, exp_clase, aum_cartera,
+                       emp_sector, geojson, scores, stamp):
+    """Wrapper aditivo: carga FEN_Apoyo y genera los dos charts nuevos.
+    Si algo falla, imprime warning y NO interrumpe el proceso principal."""
+    try:
+        fen_dep, categorias, region_dep = load_fen_apoyo(risk_path)
+        if not fen_dep:
+            return
+
+        # ---- EXCEPCIÓN EPU: solo afecta esta copia de 'districts'/'exp_clase', ----
+        # ---- NUNCA al Excel, al dashboard de Activos ni al HTML principal. -------
+        sheet_val_epu = pick_sheet(risk_path, SHEET_VALORIZ_HINTS, "Valorización de Instrumentos")
+        aum_epu, nombre_epu, clase_epu = _detectar_epu(risk_path, sheet_val_epu)
+        districts_fen = _construir_epu_para_fen(districts, aum_epu) if aum_epu > 0 else districts
+        exp_clase_fen = dict(exp_clase)
+        if aum_epu > 0:
+            exp_clase_fen["EPU"] = {"RENTA VARIABLE": aum_epu if clase_epu == "RENTA VARIABLE" else 0.0,
+                                     "RENTA FIJA": aum_epu if clase_epu == "RENTA FIJA" else 0.0,
+                                     "TOTAL": aum_epu}
+
+        activos_fisicos_fen = _activos_fisicos_por_region_fen(risk_path)
+        tabla_fen = build_fen_table_data(
+            districts_fen, fen_dep, categorias, exp_clase_fen)
+```
+Y en la llamada a `export_html_fen` (unas líneas más abajo) reemplaza los dos parámetros correspondientes:
+
+**Buscar:**
+```python
+        export_html_fen(
+            out_path=html_out,
+            geojson_dep=dep_geojson,
+            districts=districts,
+            fen_dep=fen_dep,
+            categorias=categorias,
+            exp_clase=exp_clase,
+```
+**Reemplazar con:**
+```python
+        export_html_fen(
+            out_path=html_out,
+            geojson_dep=dep_geojson,
+            districts=districts_fen,
+            fen_dep=fen_dep,
+            categorias=categorias,
+            exp_clase=exp_clase_fen,
+```
+
+Con esto: el EPU aparece como un emisor más llamado "EPU" **solo** en las tablas/mapa del archivo `FEN_Impacto - ....html` — con AUM = la suma real de `VALOR_VECTOR_LOCAL` de ese ISIN repartida geográficamente según el peso de cada subyacente, y "Activos Físicos" = la suma total (no ponderada) de activos de los 10 subyacentes detectados dinámicamente donde existan.
+
+---
+
+## 4) "Dashboard BU Dataset" (Parametria 2)
+
+Esta parte sí requiere que me confirmes algo antes de escribir el enganche final, porque cambia la estructura del parche: **¿en cuál de los tres HTML quieres el botón** — el dashboard principal (`export_html`), el de Activos Físicos/Leaflet (`generar_dashboard_activos`), o el FEN (`export_html_fen`)? Cada uno serializa su payload JS distinto y el botón debe reconstruir los montos por distrito usando el mismo truco de "share" que usé arriba (vía `peso_score`), así que prefiero no adivinar mal 150+ líneas de JS.
+
+Mientras tanto, aquí va la parte que **no cambia sin importar dónde la montes**: la lectura de "Parametria 2" con la lógica exacta que describiste (suma total por emisor en X, reemplazo por T, fallback a Valorización si T es N/A):
+
+```python
+def load_parametria2_bu(risk_path, exp_original):
+    """Lee la hoja 'Parametria 2': columna X = nombre de empresa, columna T = AUM
+    'BU Dataset' (ya es el TOTAL por emisor, no por instrumento). Si T viene vacío
+    o 'N/A', usa exp_original[emisor] (Valorización) para ese emisor.
+    Devuelve {emisor_canónico: aum_bu}."""
+    import openpyxl
+    wb = openpyxl.load_workbook(risk_path, data_only=True, read_only=True)
+    hoja = _buscar_hoja(wb.sheetnames, "Parametria 2") or "Parametria 2"
+    if hoja not in wb.sheetnames:
+        log("[BU Dataset] No se encontró la hoja 'Parametria 2'.", "WARN")
+        wb.close(); return dict(exp_original)
+    ws = wb[hoja]
+    cX, cT = column_letter_to_index("X") + 1, column_letter_to_index("T") + 1
+    eq_norm = {norm(k): v for k, v in _equiv_exposicion_all().items()}
+    bu = {}
+    for r in range(1, ws.max_row + 1):
+        nombre = ws.cell(r, cX).value
+        if nombre is None:
+            continue
+        emisor = eq_norm.get(norm(nombre), str(nombre).strip())
+        valor = ws.cell(r, cT).value
+        try:
+            valor = float(valor)
+        except (TypeError, ValueError):
+            valor = None  # vacío o "N/A"
+        if valor is not None:
+            bu[emisor] = valor
+    wb.close()
+    out = dict(exp_original)
+    for emisor, v in bu.items():
+        out[emisor] = v
+    faltantes = [e for e in exp_original if e not in bu]
+    if faltantes:
+        log(f"[BU Dataset] Sin valor en Parametria 2 para {len(faltantes)} emisor(es); "
+            f"se usa Valorización para: {faltantes}", "WARN")
+    return out
+```
+
+Dime en qué dashboard va el botón y te paso el bloque de reparto distrital + el JS del toggle, listo para pegar.
