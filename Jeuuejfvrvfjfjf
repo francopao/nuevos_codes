@@ -1,0 +1,132 @@
+## Diagnóstico
+
+El error está en esta celda:
+
+```python
+prifilc = dfcf[dfcf[1] == "ENE." + anio].index[0]
+```
+
+`anio` nunca se define en ese punto del script. Si te fijas en la estructura del archivo, verás que **después** de definir la función `main(mes, anio)`, hay un bloque de celdas sueltas (desde `import warnings` hasta justo antes del `for i in array_rutas:` final) que repite exactamente la misma lógica que ya está dentro de `main()` — parecen celdas de prueba/depuración que quedaron pegadas fuera de la función.
+
+Dentro de `main()`, `anio` existe porque es un parámetro de la función. Pero en ese bloque suelto de "prueba", `anio` solo queda definido más abajo, dentro del `for` final (`anio = i[2::]`), que se ejecuta *después*. Por eso, al llegar a la celda aislada que usa `anio`, Python no lo encuentra.
+
+Lo importante: ese bloque de prueba **no aporta nada al resultado final** — `main()` ya hace todo ese procesamiento internamente cada vez que el `for` la llama. Es código redundante, no funcional, que solo sirve para romper la ejecución con papermill.
+
+## Opción recomendada: eliminar el bloque redundante
+
+Busca (Ctrl+F) este texto exacto y bórralo por completo:
+
+```
+#%%
+import warnings
+warnings.filterwarnings("ignore")
+#%%
+    ruta_chile= r'Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\BD\IC Chile'
+    os.chdir(ruta_chile)
+
+    ##Comercio
+
+    # pattern = "CNC-Cuadro-Historico-Indice-de-Ventas-del-Comercio-Minorista*.xlsx"
+    pattern = "CNC-Cuadro-Historico-Indice-de-Ventas-del-Comercio-Minorista*.xlsx"
+    lista=glob.glob(pattern)
+    Archivo=lista[0]
+    dfc = pd.read_excel(Archivo, sheet_name="LE MINORISTA - BASE 2023")
+
+#%%
+dfct = dfc.T
+dfct = dfct.reset_index()
+dfct = dfct.iloc[:, 1:]
+dfcf = dfct.T
+
+#%% md
+<span id="papermill-error-cell" style="color:red; font-family:Helvetica Neue, Helvetica, Arial, sans-serif; font-size:2em;">Execution using papermill encountered an exception here and stopped:</span>
+#%%
+prifilc = dfcf[dfcf[1] == "ENE." + anio].index[0]
+prifilc
+#%%
+dfcf = dfcf.iloc[prifilc:prifilc+12, :11].copy()
+dfcf = dfcf.reset_index()
+dfcf = dfcf.iloc[:,1:]
+dfcf = dfcf.dropna(axis=1, how='all')
+#%%
+print(dfcf)
+#%%
+import re
+
+# --- 1. Identificar filas que son meses válidos (ENE.2026, FEB.2026, etc.)
+pattern_mes = rf"^(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\.?{anio}$"
+
+dfcf_clean = dfcf[dfcf[1].astype(str).str.match(pattern_mes, na=False)].copy()
+
+# --- 2. Si no encuentra con formato ENE.2026, intenta fallback (ENE sin año)
+if dfcf_clean.shape[0] < 12:
+    dfcf_clean = dfcf[dfcf[1].astype(str).str.contains(
+        r"^(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)",
+        case=False,
+        na=False
+    )].copy()
+
+# --- 3. Eliminar basura (filas duplicadas o textos raros)
+dfcf_clean = dfcf_clean.dropna(how='all')
+dfcf_clean = dfcf_clean.iloc[:12, :11]  # máximo 12 meses y columnas necesarias
+
+# Validación
+if dfcf_clean.shape[0] == 0:
+    raise ValueError("❌ No se encontraron filas de meses válidas")
+
+dfcf = dfcf_clean.copy()
+
+#%%
+dfcf['Fecha'] = dfcf['Fecha'].str.extract(r'(^\w+)')
+dfcf['Fecha'] = dfcf['Fecha'].replace('SEPT', 'SEP')
+```
+
+Reemplázalo por **nada** (déjalo vacío). Después de borrarlo, el script queda así al final:
+
+```python
+import warnings
+warnings.filterwarnings("ignore")
+
+for i in array_rutas[::1]:
+    m = i[0:2]
+    mes = meses_n[int(m)-1]
+    anio = i[2::] 
+    mes_ = meses_[int(m)-1]
+    mes_cod=meses_cod[int(m)-1]
+    print(mes + ' ' + anio)
+    main(mes, anio)
+```
+
+Esto elimina el `NameError` y no cambia el resultado del pipeline, porque `main()` ya recalcula `dfc`, `dfct`, `dfcf`, `prifilc`, etc. para cada periodo cuando el `for` la invoca.
+
+## Opción alternativa: si quieres conservar ese bloque para pruebas manuales
+
+Si lo usas a propósito para inspeccionar un periodo antes de correr el loop completo, basta con definir `anio` (y las variables asociadas) antes de usarlas. Busca:
+
+```
+#%%
+dfct = dfc.T
+dfct = dfct.reset_index()
+dfct = dfct.iloc[:, 1:]
+dfcf = dfct.T
+```
+
+Y reemplaza por:
+
+```
+#%%
+m = array_rutas[0][0:2]
+anio = array_rutas[0][2::]
+mes = meses_n[int(m)-1]
+mes_ = meses_[int(m)-1]
+mes_cod = meses_cod[int(m)-1]
+
+dfct = dfc.T
+dfct = dfct.reset_index()
+dfct = dfct.iloc[:, 1:]
+dfcf = dfct.T
+```
+
+Esto fija el periodo de prueba al primer elemento de `array_rutas` (abril 2026, según tu `inicio = "042026"`), igual que lo haría la primera iteración del `for` final.
+
+Te recomiendo la **primera opción** (eliminar el bloque), es más limpio y evita mantener dos copias de la misma lógica que se pueden desincronizar en el futuro.
