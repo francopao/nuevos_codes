@@ -1,0 +1,38 @@
+Repasando lo que dejamos en amarillo en Database (T13, T14, T15, T16), esto es lo que falta jalar de Bloomberg para completar el módulo FI & FX:
+
+**T13 — Panel de valuación vs. pares EM**
+
+| Indicador | Ticker sugerido | Dónde encontrarlo |
+|---|---|---|
+| Rating soberano (S&P/Fitch/Moody's) por país | pantalla `WCRS <GO>` (World Country Risk) | lista ratings de todos los países de un jalón, no hace falta ticker por país |
+| Spread EMBI Global por país | `JPEIMXS Index` (México), mismo patrón `JPEI` + código país + `S Index` para Chile/Colombia/Perú/Brasil/Sudáfrica/Polonia/Indonesia/Filipinas | escribe `EMBI <GO>`, ahí sale el listado completo de subíndices por país y confirmas el sufijo exacto (a veces Bloomberg lo cambia) |
+| Yield 10Y local de cada país | `GT<CCY>10Y Govt`, ej. `GTCLP10Y Govt` (Chile), `GTCOP10Y Govt` (Colombia), `GTPEN10Y Govt` (Perú), `GTBRL10Y Govt` (Brasil), `GTZAR10Y Govt` (Sudáfrica), `GTPLN10Y Govt` (Polonia), `GTIDR10Y Govt` (Indonesia), `GTPHP10Y Govt` (Filipinas) | ticker + `YAS <GO>`, campo yield mid |
+| Z-score del spread (5a) | no es ticker, es cálculo | jalas histórico del EMBI ticker con `GP <GO>` (5 años), y el z-score lo armas en Excel con lo que ya jalaste |
+| Cuenta corriente/PIB por país | — | `ECO <GO>`, buscas "current account % GDP" y filtras país |
+
+**T14 — Trayectoria de tasas (UST / Fed / Banxico)**
+
+| Indicador | Ticker sugerido | Dónde encontrarlo |
+|---|---|---|
+| Fed Funds implícita (forward path) | `FF1 Comdty` a `FF12 Comdty` (futuros Fed Funds) | o más directo: `WIRP <GO>` (World Interest Rate Probability) ya te da la tabla de probabilidades/path por reunión |
+| Banxico, tasa objetivo esperada | `MXONBR Index` (tasa vigente); el forward lo sacas de TIIE swaps | `WIRP <GO>` también trae México si seleccionas el banco central ahí |
+| UST 10Y forward implícito | proxy con `USSW10 Curncy` (swap 10y) o la curva de forwards de UST | `FWCM <GO>` (Forward Curve Matrix) |
+
+**T15 — Curva soberana USD de México**
+
+| Indicador | Ticker sugerido | Dónde encontrarlo |
+|---|---|---|
+| Bonos USD de México (UMS) 2Y/5Y/10Y equivalentes | prefijo `UMS` (United Mexican States), ej. busca el UMS con vencimiento más cercano a 2031/2034/2046 | escribe `UMS <GO>` y te lista todos los bonos USD vivos, eliges por vencimiento |
+| Yield y spread vs UST de cada bono | — | con el bono seleccionado, `YAS <GO>`, campos yield mid y `Z_SPRD_MID` o `OAS_SPREAD_MID` |
+
+**T16 — CCS / basis / EMBIG / GBI-EM**
+
+| Indicador | Ticker sugerido | Dónde encontrarlo |
+|---|---|---|
+| Cross-currency swap MXN 2Y/5Y/10Y | convención `MXNSW<n> Curncy` para el IRS, basis swap depende de la convención local del desk | más simple: `CCSP <GO>` (Cross Currency Swap Pricer), seleccionas MXN y el tenor |
+| EMBIG spread México | mismo `JPEIMXS Index` de arriba | `EMBI <GO>` |
+| GBI-EM México, yield | patrón `JGENVU` + código país, ej. `JGENVUMX Index` (verificar sufijo) | `GBIEM <GO>` o buscar el índice en `IN <GO>` (Index search) |
+
+Un dato rápido: en el BBG.xlsx original, la hoja Sheet1 (la que excluimos) ya traía un legend de tickers en las columnas U-Y pensado justo para CCS/basis/bonos USD — vale la pena que lo revises antes de salir a buscar todo desde cero, puede que ya tuvieras media lista armada ahí.
+
+Todos estos tickers son el patrón estándar de Bloomberg pero confírmalos con el `<GO>` screen correspondiente antes de pegarlos, porque los sufijos de los subíndices JPM a veces cambian entre vintages del índice.
