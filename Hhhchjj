@@ -1,0 +1,365 @@
+Analicé los 3 excels (todos nacen dentro de `generar_dashboard_activos`, junto al HTML). Aquí están los bloques. Uso el helper nuevo `_etiqueta_meses_considerados()` basado en `_meses_semestre_anterior()`, que ya existe y ya calcula exactamente la ventana de meses que se usa para identificar producción.
+
+**1) Nueva función helper — insertar después de `_meses_semestre_anterior` (línea ~1723, antes de `_cols_en_ventana`)**
+
+BUSCAR:
+```python
+    if ref.month <= 6:
+        y, ini = ref.year, 1        # 1er semestre en curso: Ene..mes actual
+    else:
+        y, ini = ref.year, 7        # 2º semestre en curso: Jul..mes actual
+    return [(y, m) for m in range(ini, ref.month + 1)]
+
+
+def _cols_en_ventana(ws, fila_fecha):
+```
+
+REEMPLAZAR:
+```python
+    if ref.month <= 6:
+        y, ini = ref.year, 1        # 1er semestre en curso: Ene..mes actual
+    else:
+        y, ini = ref.year, 7        # 2º semestre en curso: Jul..mes actual
+    return [(y, m) for m in range(ini, ref.month + 1)]
+
+
+def _etiqueta_meses_considerados(ref=None):
+    """Etiqueta legible de los meses considerados en la ventana de producción
+    (p.ej. 'Ene26 - Abr26'), a partir de _meses_semestre_anterior()."""
+    meses = _meses_semestre_anterior(ref)
+    if not meses:
+        return ""
+    (y0, m0), (y1, m1) = meses[0], meses[-1]
+    ini = f"{_MESES_ABREV_ES[m0]}{str(y0)[-2:]}"
+    fin = f"{_MESES_ABREV_ES[m1]}{str(y1)[-2:]}"
+    return ini if ini == fin else f"{ini} - {fin}"
+
+
+def _cols_en_ventana(ws, fila_fecha):
+```
+
+**2) `export_excel` — nota al inicio de cada hoja de empresa (línea ~3208)**
+
+BUSCAR:
+```python
+        ws["A2"] = (f"Peso fuente total: {sub['tmf'].sum():,.2f} {m['unidad']}   ·   "
+                    f"Exposición en cartera: S/ {exp.get(e,0):,.0f}   ·   "
+                    f"Asignación: {METODO_ASIGNACION}")
+        ws["A2"].font = sub_font
+        if sub.empty:
+            ws["A4"] = "Sin registros para esta empresa en el archivo."
+            continue
+```
+
+REEMPLAZAR:
+```python
+        ws["A2"] = (f"Peso fuente total: {sub['tmf'].sum():,.2f} {m['unidad']}   ·   "
+                    f"Exposición en cartera: S/ {exp.get(e,0):,.0f}   ·   "
+                    f"Asignación: {METODO_ASIGNACION}")
+        ws["A2"].font = sub_font
+        ws["A3"] = f"Meses de producción considerados: {_etiqueta_meses_considerados()}"
+        ws["A3"].font = sub_font
+        if sub.empty:
+            ws["A5"] = "Sin registros para esta empresa en el archivo."
+            continue
+```
+
+**3) `generar_excel_tabla_resumen` — variable `meses_lbl` (línea ~6217)**
+
+BUSCAR:
+```python
+    niveles = [1, 2, 3, 4, 5]
+    holding_info = holding_info or {}
+    scores = _calc_scores_py(districts)
+
+    # NUEVO: AUM ponderado COMPLETO por emisor (todos los aportes, sin filtrar por score).
+```
+
+REEMPLAZAR:
+```python
+    niveles = [1, 2, 3, 4, 5]
+    holding_info = holding_info or {}
+    scores = _calc_scores_py(districts)
+    meses_lbl = _etiqueta_meses_considerados()
+
+    # NUEVO: AUM ponderado COMPLETO por emisor (todos los aportes, sin filtrar por score).
+```
+
+**4) `generar_excel_tabla_resumen` — columnas + fila (línea ~6302)**
+
+BUSCAR:
+```python
+        cols = ["Empresa", "Sector", "AUM Total (S/)", "AUM Perú (S/)",
+                "AUM Cubierto (S/)", "Cobertura (S/)", "% ponderación", "Países"]
+```
+
+REEMPLAZAR:
+```python
+        cols = ["Empresa", "Sector", "Meses Considerados", "AUM Total (S/)", "AUM Perú (S/)",
+                "AUM Cubierto (S/)", "Cobertura (S/)", "% ponderación", "Países"]
+```
+
+**5) `generar_excel_tabla_resumen` — fila de datos (línea ~6340)**
+
+BUSCAR:
+```python
+            cob_soles = (aum_emp_cub.get(e, 0) / tot) if tot else 0   # cobertura por plata
+            fila = [e, emp_sector.get(e, ""), aum_orig, tot,
+                    aum_emp_cub.get(e, 0), cob_soles, pct_pond, paises]
+```
+
+REEMPLAZAR:
+```python
+            cob_soles = (aum_emp_cub.get(e, 0) / tot) if tot else 0   # cobertura por plata
+            fila = [e, emp_sector.get(e, ""), meses_lbl, aum_orig, tot,
+                    aum_emp_cub.get(e, 0), cob_soles, pct_pond, paises]
+```
+
+**6) `generar_excel_tabla_resumen` — formatos (reindex completo, línea ~6370)**
+
+BUSCAR:
+```python
+            for j, v in enumerate(fila, start=1):
+                c = ws.cell(row=r, column=j, value=v); c.font = F_BODY; c.border = BORDER
+                if j == 27:                                  # Clasificación ERR (última de bloque)
+                    c.alignment = A_LW
+                elif j == 8:                                 # Países
+                    c.alignment = A_L
+                else:
+                    c.alignment = A_L if j in (1, 2) else (A_R if j in (3, 4, 5) else A_C)
+                if j in (3, 4, 5):                           # AUM Total / Perú / Cubierto
+                    c.number_format = FMT_S
+                elif j == 6:                                 # Cobertura (S/)
+                    c.number_format = FMT_P; c.alignment = A_C
+                elif j == 7:                                 # % ponderación
+                    c.number_format = FMT_P
+                elif 9 <= j <= 18:                           # bloques % / monto por nivel
+                    c.number_format = FMT_P if (j % 2 == 1) else FMT_S
+                elif j == 19:                                # Nivel 4+5
+                    c.number_format = FMT_P; c.alignment = A_C
+                    c.font = Font(name="Calibri", size=10, bold=True, color="1F2533")
+                    c.fill = fill_nivel45(v)
+
+                elif 20 <= j <= 23:                          # scores
+                    c.number_format = FMT_SC; c.fill = fill_score(v)
+                elif j == 24 and fill_mit(v):                # mitigante
+                    c.fill = fill_mit(v)
+                elif j in (25, 26):                          # NUEVO: Score / Score Ajustado
+                    c.number_format = FMT_SC; c.fill = fill_score(v)
+                elif j == 28:                                # Cobertura por Activos (%)
+                    c.number_format = FMT_P; c.alignment = A_C
+                elif j in (29, 30):                          # Activos totales / sin cobertura
+                    c.number_format = '#,##0'; c.alignment = A_C
+            r += 1
+
+        widths = [26, 16, 18, 18, 18, 13, 13, 26] + [11, 16] * 5 + [12,
+                                                                     10, 11, 11, 12, 16, 10, 15, 30,
+                                                                     16, 13, 18]
+
+        for j, w in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(j)].width = w
+
+        # ocultar Países (8), Monto Nivel 1-5 (10,12,14,16,18), Scores (20-23),
+        # Activos totales/sin cobertura (27,28). Nivel 4+5 (19) queda VISIBLE.
+        for j in (8, 10, 12, 14, 16, 18, 20, 21, 22, 23, 29, 30):
+            ws.column_dimensions[get_column_letter(j)].hidden = True
+
+        ws.freeze_panes = "I5"
+```
+
+REEMPLAZAR:
+```python
+            for j, v in enumerate(fila, start=1):
+                c = ws.cell(row=r, column=j, value=v); c.font = F_BODY; c.border = BORDER
+                if j == 28:                                  # Clasificación ERR (última de bloque)
+                    c.alignment = A_LW
+                elif j == 9:                                 # Países
+                    c.alignment = A_L
+                else:
+                    c.alignment = A_L if j in (1, 2, 3) else (A_R if j in (4, 5, 6) else A_C)
+                if j in (4, 5, 6):                           # AUM Total / Perú / Cubierto
+                    c.number_format = FMT_S
+                elif j == 7:                                 # Cobertura (S/)
+                    c.number_format = FMT_P; c.alignment = A_C
+                elif j == 8:                                 # % ponderación
+                    c.number_format = FMT_P
+                elif 10 <= j <= 19:                          # bloques % / monto por nivel
+                    c.number_format = FMT_P if (j % 2 == 0) else FMT_S
+                elif j == 20:                                # Nivel 4+5
+                    c.number_format = FMT_P; c.alignment = A_C
+                    c.font = Font(name="Calibri", size=10, bold=True, color="1F2533")
+                    c.fill = fill_nivel45(v)
+
+                elif 21 <= j <= 24:                          # scores
+                    c.number_format = FMT_SC; c.fill = fill_score(v)
+                elif j == 25 and fill_mit(v):                # mitigante
+                    c.fill = fill_mit(v)
+                elif j in (26, 27):                          # NUEVO: Score / Score Ajustado
+                    c.number_format = FMT_SC; c.fill = fill_score(v)
+                elif j == 29:                                # Cobertura por Activos (%)
+                    c.number_format = FMT_P; c.alignment = A_C
+                elif j in (30, 31):                          # Activos totales / sin cobertura
+                    c.number_format = '#,##0'; c.alignment = A_C
+            r += 1
+
+        widths = [26, 16, 20, 18, 18, 18, 13, 13, 26] + [11, 16] * 5 + [12,
+                                                                         10, 11, 11, 12, 16, 10, 15, 30,
+                                                                         16, 13, 18]
+
+        for j, w in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(j)].width = w
+
+        # ocultar Países (9), Monto Nivel 1-5 (11,13,15,17,19), Scores (21-24),
+        # Activos totales/sin cobertura (30,31). Nivel 4+5 (20) queda VISIBLE.
+        for j in (9, 11, 13, 15, 17, 19, 21, 22, 23, 24, 30, 31):
+            ws.column_dimensions[get_column_letter(j)].hidden = True
+
+        ws.freeze_panes = "J5"
+```
+
+**7) `generar_excel_riesgos` — variable `meses_lbl` (línea ~6587)**
+
+BUSCAR:
+```python
+    scores = _calc_scores_py(districts)
+    activos = []
+```
+
+REEMPLAZAR:
+```python
+    scores = _calc_scores_py(districts)
+    meses_lbl = _etiqueta_meses_considerados()
+    activos = []
+```
+
+**8) Hoja "Activos por Empresa" (línea ~6654)**
+
+BUSCAR:
+```python
+    ws = wb.create_sheet("Activos por Empresa"); ws.sheet_view.showGridLines = False
+    header_row(ws, 1, ["Empresa", "Sector", "AUM Total Empresa (S/)", "Activo Físico",
+                       "Departamento", "Provincia", "Distrito", "Score MM",
+                       "Score Inund.", "Score Sequía", "Plata del Activo (S/)"],
+               [26, 16, 20, 30, 16, 18, 18, 10, 11, 11, 18])
+    r = 2
+    for x in sorted(activos, key=lambda z: (z["emisor"], -z["plata"])):
+        fila = [x["emisor"], x["sector"], aum_emp.get(x["emisor"], 0), x["activo"],
+                x["dep"], x["prov"], x["dist"],
+                x["mm"] if isinstance(x["mm"], (int, float)) else "N/D",
+                x["inu"] if isinstance(x["inu"], (int, float)) else "N/D",
+                x["seq"] if isinstance(x["seq"], (int, float)) else "N/D",
+                round(x["plata"], 2)]
+        for j, v in enumerate(fila, start=1):
+            c = ws.cell(row=r, column=j, value=v); c.font = F_BODY; c.border = BORDER
+            c.alignment = A_L if j in (1, 2, 4, 5, 6, 7) else (A_R if j in (3, 11) else A_C)
+            if j in (3, 11): c.number_format = FMT_S
+        r += 1
+    ws.freeze_panes = "A2"
+    if r > 2: ws.auto_filter.ref = f"A1:K{r-1}"
+```
+
+REEMPLAZAR:
+```python
+    ws = wb.create_sheet("Activos por Empresa"); ws.sheet_view.showGridLines = False
+    header_row(ws, 1, ["Empresa", "Sector", "Meses Considerados", "AUM Total Empresa (S/)",
+                       "Activo Físico", "Departamento", "Provincia", "Distrito", "Score MM",
+                       "Score Inund.", "Score Sequía", "Plata del Activo (S/)"],
+               [26, 16, 20, 20, 30, 16, 18, 18, 10, 11, 11, 18])
+    r = 2
+    for x in sorted(activos, key=lambda z: (z["emisor"], -z["plata"])):
+        fila = [x["emisor"], x["sector"], meses_lbl, aum_emp.get(x["emisor"], 0), x["activo"],
+                x["dep"], x["prov"], x["dist"],
+                x["mm"] if isinstance(x["mm"], (int, float)) else "N/D",
+                x["inu"] if isinstance(x["inu"], (int, float)) else "N/D",
+                x["seq"] if isinstance(x["seq"], (int, float)) else "N/D",
+                round(x["plata"], 2)]
+        for j, v in enumerate(fila, start=1):
+            c = ws.cell(row=r, column=j, value=v); c.font = F_BODY; c.border = BORDER
+            c.alignment = A_L if j in (1, 2, 3, 5, 6, 7, 8) else (A_R if j in (4, 12) else A_C)
+            if j in (4, 12): c.number_format = FMT_S
+        r += 1
+    ws.freeze_panes = "A2"
+    if r > 2: ws.auto_filter.ref = f"A1:L{r-1}"
+```
+
+**9) Hoja "Score por Empresa" (línea ~6702)**
+
+BUSCAR:
+```python
+    header_row(ws, 4, ["Empresa", "Sector", "AUM Total (S/)", "Score MM", "Score Inund.",
+                       "Score Sequía", "Score Global", "Mitigante (" + str(periodo) + ")",
+                       "Score Ajustado"],
+               [26, 16, 18, 11, 12, 12, 13, 18, 13])
+    r = 5
+    for e in sorted(emisores, key=lambda z: -scores[z]["global"]):
+        s = scores[e]; mit = _mit_lookup(e, mitigantes)
+        factor_mit = FACTOR_MITIGANTE.get(mit, 1.0)
+        score_ajustado = s["global"] * factor_mit        # solo para el color de la celda
+        fila = [e, emp_sector.get(e, ""), aum_emp.get(e, 0),
+                s["mm"], s["inu"], s["seq"], s["global"], mit]
+        for j, v in enumerate(fila, start=1):
+            c = ws.cell(row=r, column=j, value=v); c.font = F_BODY; c.border = BORDER
+            c.alignment = A_L if j in (1, 2) else (A_R if j == 3 else A_C)
+            if j == 3: c.number_format = FMT_S
+            if j in (4, 5, 6, 7): c.number_format = FMT_SC; c.fill = fill_score(v)
+            if j == 8 and fill_mit(v): c.fill = fill_mit(v)
+        # NUEVO: Score Ajustado = Score Global x factor del Mitigante, como
+        # fórmula de Excel (columna G = Score Global, columna H = Mitigante).
+        c9 = ws.cell(row=r, column=9,
+                     value=f'=ROUND(G{r}*IF(H{r}="Bajo",1,IF(H{r}="Medio",0.9,'
+                           f'IF(H{r}="Alto",0.8,1))),2)')
+        c9.font = F_BODY; c9.border = BORDER; c9.alignment = A_C
+        c9.number_format = FMT_SC; c9.fill = fill_score(score_ajustado)
+        r += 1
+    ws.freeze_panes = "A5"
+    if r > 5: ws.auto_filter.ref = f"A4:I{r-1}"
+```
+
+REEMPLAZAR:
+```python
+    header_row(ws, 4, ["Empresa", "Sector", "Meses Considerados", "AUM Total (S/)", "Score MM",
+                       "Score Inund.", "Score Sequía", "Score Global",
+                       "Mitigante (" + str(periodo) + ")", "Score Ajustado"],
+               [26, 16, 20, 18, 11, 12, 12, 13, 18, 13])
+    r = 5
+    for e in sorted(emisores, key=lambda z: -scores[z]["global"]):
+        s = scores[e]; mit = _mit_lookup(e, mitigantes)
+        factor_mit = FACTOR_MITIGANTE.get(mit, 1.0)
+        score_ajustado = s["global"] * factor_mit        # solo para el color de la celda
+        fila = [e, emp_sector.get(e, ""), meses_lbl, aum_emp.get(e, 0),
+                s["mm"], s["inu"], s["seq"], s["global"], mit]
+        for j, v in enumerate(fila, start=1):
+            c = ws.cell(row=r, column=j, value=v); c.font = F_BODY; c.border = BORDER
+            c.alignment = A_L if j in (1, 2, 3) else (A_R if j == 4 else A_C)
+            if j == 4: c.number_format = FMT_S
+            if j in (5, 6, 7, 8): c.number_format = FMT_SC; c.fill = fill_score(v)
+            if j == 9 and fill_mit(v): c.fill = fill_mit(v)
+        # NUEVO: Score Ajustado = Score Global x factor del Mitigante, como
+        # fórmula de Excel (columna H = Score Global, columna I = Mitigante).
+        c9 = ws.cell(row=r, column=10,
+                     value=f'=ROUND(H{r}*IF(I{r}="Bajo",1,IF(I{r}="Medio",0.9,'
+                           f'IF(I{r}="Alto",0.8,1))),2)')
+        c9.font = F_BODY; c9.border = BORDER; c9.alignment = A_C
+        c9.number_format = FMT_SC; c9.fill = fill_score(score_ajustado)
+        r += 1
+    ws.freeze_panes = "A5"
+    if r > 5: ws.auto_filter.ref = f"A4:J{r-1}"
+```
+
+**10) Consistencia 1S/2S en nombres de salida (línea ~8186)**
+
+Encontré el origen real de la inconsistencia: `periodo` (usado en todos los Excel/HTML principales) usa año de 2 dígitos ("1S26"), pero `tcfd_tag` (usado solo para las copias TCFD) arma el año en 4 dígitos ("1S2026"). Por eso terminas con archivos tipo "Dashboard_Activos_Riesgo - 1S26.html" junto a "Dashboard Riesgos Fisicos - 1S2026.html" para el mismo semestre.
+
+BUSCAR:
+```python
+    tcfd_semestre, tcfd_anio = _semestre_anio_tcfd(_b1_val)
+    tcfd_tag = f"{tcfd_semestre}{tcfd_anio}"
+```
+
+REEMPLAZAR:
+```python
+    tcfd_semestre, tcfd_anio = _semestre_anio_tcfd(_b1_val)
+    tcfd_tag = f"{tcfd_semestre}{str(tcfd_anio)[-2:]}"
+```
+
+Con esto, `tcfd_tag` queda en el mismo formato ("1S26"/"2S26") que `periodo`, así que ninguna salida del mismo corte podrá decir "1S" en un archivo y "2S" (o años distintos) en otro.
