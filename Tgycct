@@ -1,0 +1,569 @@
+Now let's check the other two occurrences (generar_excel_riesgos ~6603-6680, and the third ~6700-6740).
+
+A continuación tienes el diagnóstico de cada problema y los bloques **BUSCAR / REEMPLAZAR** listos para Ctrl+H (los nombres de función/variable citados son los del propio `Franboard_3332.txt`).
+
+## 1) Inconsistencia de semestre ("1S26" cuando el corte es Dic26 → debería ser "2S26")
+
+**Causa real:** `CORTE_LABEL`/`SEMESTRE_REF` sí están atados a `CORTE_MES/CORTE_ANIO` (correcto), pero el `periodo` que se usa para nombrar TODOS los outputs y para el texto "Periodo X" sale de `_periodo_actual()`, que en vez de usar siempre el semestre que corresponde al corte, **busca si esa hoja ya existe en `Mitigantes.xlsx`** y si no la encuentra, devuelve silenciosamente el semestre anterior. Como recién empieza Dic26 (2S26), lo normal es que la hoja "2S26" de Mitigantes aún no exista → el script cae al fallback "1S26" y ese "1S26" queda igual en el nombre de archivo y en el texto interno (por eso se ven "consistentes" entre sí pero equivocados frente al corte real).
+
+**BUSCAR:**
+```python
+def _periodo_actual(mitigantes_path=None):
+    """Etiqueta de semestre ('1S26', '2S25', ...). Si hay archivo de mitigantes usa
+    la hoja de semestre encontrada; si no, la calcula de la fecha."""
+    from datetime import datetime
+    # FIX: antes usaba la fecha REAL de hoy; ahora usa SEMESTRE_REF, que ya
+    # está atado a CORTE_MES/CORTE_ANIO.
+    hoy = datetime.strptime(SEMESTRE_REF, "%Y-%m-%d")
+    anio2 = str(hoy.year)[-2:]
+    sem = '1' if hoy.month <= 6 else '2'
+    candidatos = [f"{sem}S{anio2}",
+                  (f"2S{str(hoy.year - 1)[-2:]}" if sem == '1' else f"1S{anio2}")]
+    if mitigantes_path and os.path.exists(mitigantes_path):
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(mitigantes_path, read_only=True)
+            hojas = wb.sheetnames
+            wb.close()
+            for c in candidatos:
+                if c in hojas:
+                    return c
+        except Exception:
+            pass
+    return candidatos[0]
+```
+
+**REEMPLAZAR:**
+```python
+def _periodo_actual(mitigantes_path=None):
+    """Etiqueta de semestre ('1S26', '2S25', ...), SIEMPRE atada a SEMESTRE_REF
+    (CORTE_MES/CORTE_ANIO). FIX: antes, si la hoja de ESTE semestre aún no existía
+    en Mitigantes.xlsx, esta función devolvía el semestre ANTERIOR, y ese valor
+    quedaba grabado como "periodo" en el nombre de TODOS los archivos de salida y
+    en los textos "Periodo X" -> generaba la inconsistencia reportada (corte Dic26
+    saliendo como "1S26"). El parámetro 'mitigantes_path' ya NO decide el periodo;
+    solo decide qué hoja de Mitigantes leer, lo cual se resuelve aparte en
+    leer_mitigantes()/_leer_mitigantes_hoja() con su propio fallback."""
+    from datetime import datetime
+    hoy = datetime.strptime(SEMESTRE_REF, "%Y-%m-%d")
+    anio2 = str(hoy.year)[-2:]
+    sem = '1' if hoy.month <= 6 else '2'
+    return f"{sem}S{anio2}"
+```
+
+Con esto, `Riesgos_Fisicos_Cartera`, `Riesgos Climáticos`, `Exposicion Riesgo CENEPRED` y `Dashboard_Activos_Riesgo` (las 4 salidas, todas llaman a `_periodo_actual`) quedan siempre en el semestre real del corte.
+
+## 2) "Meses Considerados" fiel por empresa (no la ventana completa del semestre)
+
+**Causa:** `_etiqueta_meses_considerados()` devuelve una sola etiqueta GLOBAL ("Jul26 - Dic26") para todas las empresas, sin mirar si esa empresa puntual tiene datos hasta el final de la ventana. Hay que registrar, mes a mes, en cuáles meses hubo dato real **por empresa** en BD Minería/BD Construcción/BD Utilities, y usar "Memoria Anual Histórica" para las que vienen directo del Excel principal (hoja propia/Financiero).
+
+**2.1 — Agregar el registro global y el helper.** Justo después de la función `_etiqueta_meses_considerados` (la dejamos intacta, ya no se usará para el reporte pero no estorba):
+
+**BUSCAR:**
+```python
+def _etiqueta_meses_considerados(ref=None):
+    """Etiqueta legible de los meses considerados en la ventana de producción
+    (p.ej. 'Ene26 - Abr26'), a partir de _meses_semestre_anterior()."""
+    meses = _meses_semestre_anterior(ref)
+    if not meses:
+        return ""
+    (y0, m0), (y1, m1) = meses[0], meses[-1]
+    ini = f"{_MESES_ABREV_ES[m0]}{str(y0)[-2:]}"
+    fin = f"{_MESES_ABREV_ES[m1]}{str(y1)[-2:]}"
+    return ini if ini == fin else f"{ini} - {fin}"
+```
+
+**REEMPLAZAR:**
+```python
+def _etiqueta_meses_considerados(ref=None):
+    """Etiqueta legible de los meses considerados en la ventana de producción
+    (p.ej. 'Ene26 - Abr26'), a partir de _meses_semestre_anterior()."""
+    meses = _meses_semestre_anterior(ref)
+    if not meses:
+        return ""
+    (y0, m0), (y1, m1) = meses[0], meses[-1]
+    ini = f"{_MESES_ABREV_ES[m0]}{str(y0)[-2:]}"
+    fin = f"{_MESES_ABREV_ES[m1]}{str(y1)[-2:]}"
+    return ini if ini == fin else f"{ini} - {fin}"
+
+
+# --- "Meses Considerados" REAL por empresa: no la ventana objetivo del semestre,
+# sino los meses en los que EFECTIVAMENTE hubo dato en BD Minería/BD Construcción/
+# BD Utilities para esa empresa puntual. Lo alimentan load_produccion/load_utilities/
+# load_construccion. Las empresas que NO aparecen aquí (hoja propia, Financiero, o
+# cualquier otra con data DIRECTA en "1. Riesgos Fisicos (Mapa Distrital)") usan el
+# valor estándar MESES_CONSIDERADOS_DEFAULT.
+MESES_CONSIDERADOS_EMPRESA = {}
+MESES_CONSIDERADOS_DEFAULT = "Memoria Anual Histórica"
+
+
+def _registrar_meses_empresa(empresa, anio, mes):
+    """Registra que 'empresa' tuvo dato real en (anio, mes)."""
+    if not empresa:
+        return
+    MESES_CONSIDERADOS_EMPRESA.setdefault(empresa, set()).add((int(anio), int(mes)))
+
+
+def _etiqueta_meses_empresa(empresa):
+    """Etiqueta de meses REALMENTE considerados para 'empresa' (p.ej. 'Jul26 - Set26'),
+    a partir de lo registrado por _registrar_meses_empresa. Si la empresa no tiene
+    registro (viene directo del Excel principal / hoja propia / Financiero), usa
+    MESES_CONSIDERADOS_DEFAULT ('Memoria Anual Histórica')."""
+    meses = MESES_CONSIDERADOS_EMPRESA.get(empresa)
+    if not meses:
+        return MESES_CONSIDERADOS_DEFAULT
+    ms = sorted(meses)
+    (y0, m0), (y1, m1) = ms[0], ms[-1]
+    ini = f"{_MESES_ABREV_ES[m0]}{str(y0)[-2:]}"
+    fin = f"{_MESES_ABREV_ES[m1]}{str(y1)[-2:]}"
+    return ini if ini == fin else f"{ini} - {fin}"
+```
+
+**2.2 — `_cols_en_ventana`: devolver también el mapa columna→fecha** (lo necesitan Utilities/Construcción para saber, fila a fila, en qué mes concreto hubo dato):
+
+**BUSCAR:**
+```python
+    cols = [c for d, c in todas if (d.year, d.month) in obj_set]
+    presentes = {(d.year, d.month) for d, c in todas if (d.year, d.month) in obj_set}
+    faltantes = [ym for ym in objetivo if ym not in presentes]
+    etq = f"{objetivo[0][0]}-{objetivo[0][1]:02d} a {objetivo[-1][0]}-{objetivo[-1][1]:02d}"
+    if not cols:
+        # fallback: 6 meses más recientes CON datos reales
+        todas.sort(reverse=True)
+        cols = [c for d, c in todas[:6]]
+        return cols, etq, faltantes, True
+    return cols, etq, faltantes, False
+```
+
+**REEMPLAZAR:**
+```python
+    cols = [c for d, c in todas if (d.year, d.month) in obj_set]
+    presentes = {(d.year, d.month) for d, c in todas if (d.year, d.month) in obj_set}
+    faltantes = [ym for ym in objetivo if ym not in presentes]
+    etq = f"{objetivo[0][0]}-{objetivo[0][1]:02d} a {objetivo[-1][0]}-{objetivo[-1][1]:02d}"
+    if not cols:
+        # fallback: 6 meses más recientes CON datos reales
+        todas.sort(reverse=True)
+        cols = [c for d, c in todas[:6]]
+        col_fecha = {c: d for d, c in todas}
+        return cols, etq, faltantes, True, col_fecha
+    col_fecha = {c: d for d, c in todas}
+    return cols, etq, faltantes, False, col_fecha
+```
+
+**2.3 — Los dos call-sites de `_cols_en_ventana`** (en `load_utilities` y `load_construccion`):
+
+**BUSCAR:**
+```python
+    cols, etq, faltan, fb = _cols_en_ventana(ws, 1)
+```
+**REEMPLAZAR:**
+```python
+    cols, etq, faltan, fb, col_fecha = _cols_en_ventana(ws, 1)
+```
+
+**BUSCAR:**
+```python
+    cols, etq, faltan, fb = _cols_en_ventana(ws, fila_fecha)
+```
+**REEMPLAZAR:**
+```python
+    cols, etq, faltan, fb, col_fecha = _cols_en_ventana(ws, fila_fecha)
+```
+
+**2.4 — Registrar meses en `load_utilities`:**
+
+**BUSCAR:**
+```python
+        central = ws.cell(r, 4).value
+        mw = _suma_ventana(ws, r, cols)
+        if not isinstance(mw, (int, float)) or mw <= 0:
+            continue   # central de baja / sin dato en el periodo
+        loc = ubic.get(norm(central))
+```
+**REEMPLAZAR:**
+```python
+        central = ws.cell(r, 4).value
+        mw = _suma_ventana(ws, r, cols)
+        if not isinstance(mw, (int, float)) or mw <= 0:
+            continue   # central de baja / sin dato en el periodo
+        # NUEVO: registra mes a mes en cuáles SÍ hubo dato real para ESTA empresa.
+        for c in cols:
+            v = ws.cell(r, c).value
+            if isinstance(v, (int, float)) and v and c in col_fecha:
+                d = col_fecha[c]
+                _registrar_meses_empresa(canon, d.year, d.month)
+        loc = ubic.get(norm(central))
+```
+
+**2.5 — Registrar meses en `load_construccion`:**
+
+**BUSCAR:**
+```python
+        mt = _suma_ventana(ws, r, cols)
+        if not isinstance(mt, (int, float)) or mt <= 0:
+            continue
+        # nombre(s) de planta para ubicar: descriptor completo, o desglose 'A + B'
+        destinos = map_norm.get(norm(desc), [desc])
+```
+**REEMPLAZAR:**
+```python
+        mt = _suma_ventana(ws, r, cols)
+        if not isinstance(mt, (int, float)) or mt <= 0:
+            continue
+        # NUEVO: registra mes a mes en cuáles SÍ hubo dato real para ESTA empresa.
+        for c in cols:
+            v = ws.cell(r, c).value
+            if isinstance(v, (int, float)) and v and c in col_fecha:
+                d = col_fecha[c]
+                _registrar_meses_empresa(canon, d.year, d.month)
+        # nombre(s) de planta para ubicar: descriptor completo, o desglose 'A + B'
+        destinos = map_norm.get(norm(desc), [desc])
+```
+
+**2.6 — Registrar meses en `load_produccion` (minería):**
+
+**BUSCAR:**
+```python
+        acum = sum(v for c in wcols for v in [ws.cell(r, c).value]
+                   if isinstance(v, (int, float)))
+        filas.append({"empresa": can, "unidad_minera": str(uni).strip(),
+                      "mineral": str(mineral).strip(), "unidad_norm": um,
+                      "factor": UNIDAD_A_TMF[um], "acum": float(acum),
+                      "tmf": float(acum) * UNIDAD_A_TMF[um]})
+```
+**REEMPLAZAR:**
+```python
+        acum = sum(v for c in wcols for v in [ws.cell(r, c).value]
+                   if isinstance(v, (int, float)))
+        # NUEVO: registra mes a mes en cuáles SÍ hubo dato real para ESTA empresa.
+        for c, d in inwin:
+            v = ws.cell(r, c).value
+            if isinstance(v, (int, float)) and v:
+                _registrar_meses_empresa(can, d.year, d.month)
+        filas.append({"empresa": can, "unidad_minera": str(uni).strip(),
+                      "mineral": str(mineral).strip(), "unidad_norm": um,
+                      "factor": UNIDAD_A_TMF[um], "acum": float(acum),
+                      "tmf": float(acum) * UNIDAD_A_TMF[um]})
+```
+
+**2.7 — Que la empresa "dueña" (participación cruzada) herede los meses de su participada:**
+
+**BUSCAR:**
+```python
+            _g["unidad_minera"] = f"{_r['unidad_minera']} ({_frac*100:.0f}% part. en {_r['empresa']})"
+            _extra.append(_g)
+```
+**REEMPLAZAR:**
+```python
+            _g["unidad_minera"] = f"{_r['unidad_minera']} ({_frac*100:.0f}% part. en {_r['empresa']})"
+            _extra.append(_g)
+            # NUEVO: el dueño también "ve" los mismos meses que su participada.
+            for _ym in MESES_CONSIDERADOS_EMPRESA.get(_r["empresa"], set()):
+                _registrar_meses_empresa(_dueno, _ym[0], _ym[1])
+```
+
+**2.8 — Usar `_etiqueta_meses_empresa(e)` en vez del `meses_lbl` global, en los 3 lugares donde se arma la columna:**
+
+**BUSCAR** (aparece dos veces idéntico — en `generar_excel_tabla_resumen` y en `generar_excel_riesgos`; Reemplazar Todo corrige ambas):
+```python
+    scores = _calc_scores_py(districts)
+    meses_lbl = _etiqueta_meses_considerados()
+```
+**REEMPLAZAR:**
+```python
+    scores = _calc_scores_py(districts)
+```
+
+**BUSCAR:**
+```python
+            fila = [e, emp_sector.get(e, ""), meses_lbl, aum_orig, tot,
+                    aum_emp_cub.get(e, 0), cob_soles, pct_pond, paises]
+```
+**REEMPLAZAR:**
+```python
+            fila = [e, emp_sector.get(e, ""), _etiqueta_meses_empresa(e), aum_orig, tot,
+                    aum_emp_cub.get(e, 0), cob_soles, pct_pond, paises]
+```
+
+**BUSCAR:**
+```python
+        fila = [x["emisor"], x["sector"], meses_lbl, aum_emp.get(x["emisor"], 0), x["activo"],
+```
+**REEMPLAZAR:**
+```python
+        fila = [x["emisor"], x["sector"], _etiqueta_meses_empresa(x["emisor"]), aum_emp.get(x["emisor"], 0), x["activo"],
+```
+
+**BUSCAR:**
+```python
+        fila = [e, emp_sector.get(e, ""), meses_lbl, aum_emp.get(e, 0),
+                s["mm"], s["inu"], s["seq"], s["global"], mit]
+```
+**REEMPLAZAR:**
+```python
+        fila = [e, emp_sector.get(e, ""), _etiqueta_meses_empresa(e), aum_emp.get(e, 0),
+                s["mm"], s["inu"], s["seq"], s["global"], mit]
+```
+
+## 3) "Riesgos_Fisicos_Cartera": columna "Meses Considerados" en C (hoja Resumen) + quitar A2 de cada hoja de empresa
+
+**3.1 — Hoja "Resumen" (`export_excel`):**
+
+**BUSCAR:**
+```python
+    headers = ["Empresa (canónica)", "Sector", "Producción / Créditos", "N° distritos",
+               "Exposición cartera (S/)", "% de la exposición total"]
+    ws.append([])
+    ws.append(headers)
+    hrow = ws.max_row
+    style_header(ws, hrow, len(headers))
+    prod_emp = df_assign.groupby("empresa")["tmf"].sum().to_dict()
+    ndist_emp = df_assign[df_assign["tmf"] > 0].groupby("empresa")["ubigeo"].nunique().to_dict()
+    for e in universo:
+        ws.append([e, emp_sector.get(e, ""), round(prod_emp.get(e, 0.0), 2),
+                   int(ndist_emp.get(e, 0)), round(exp.get(e, 0.0), 2), None])
+        r = ws.max_row
+    # total + porcentajes con fórmulas (A=Empresa B=Sector C=Prod D=NDist E=Exp F=%)
+    first = hrow + 1
+    last = ws.max_row
+    ws.append(["TOTAL", "", f"=SUM(C{first}:C{last})", f"=SUM(D{first}:D{last})",
+               f"=SUM(E{first}:E{last})", None])
+    trow = ws.max_row
+    for i, e in enumerate(universo):
+        rr = first + i
+        ws.cell(rr, 6).value = f"=IF($E${trow}=0,0,E{rr}/$E${trow})"
+        ws.cell(rr, 6).number_format = "0.0%"
+    ws.cell(trow, 6).value = f"=IF($E${trow}=0,0,SUM(E{first}:E{last})/$E${trow})"
+    ws.cell(trow, 6).number_format = "0.0%"
+    for c in range(1, 7):
+        ws.cell(trow, c).font = Font(name="Calibri", bold=True)
+    for rr in range(first, trow + 1):
+        ws.cell(rr, 3).number_format = "#,##0.00"
+        ws.cell(rr, 5).number_format = "#,##0"
+    widths = [26, 13, 22, 13, 22, 22]
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = f"A{hrow + 1}"
+```
+**REEMPLAZAR:**
+```python
+    headers = ["Empresa (canónica)", "Sector", "Meses Considerados", "Producción / Créditos",
+               "N° distritos", "Exposición cartera (S/)", "% de la exposición total"]
+    ws.append([])
+    ws.append(headers)
+    hrow = ws.max_row
+    style_header(ws, hrow, len(headers))
+    prod_emp = df_assign.groupby("empresa")["tmf"].sum().to_dict()
+    ndist_emp = df_assign[df_assign["tmf"] > 0].groupby("empresa")["ubigeo"].nunique().to_dict()
+    for e in universo:
+        ws.append([e, emp_sector.get(e, ""), _etiqueta_meses_empresa(e),
+                   round(prod_emp.get(e, 0.0), 2),
+                   int(ndist_emp.get(e, 0)), round(exp.get(e, 0.0), 2), None])
+        r = ws.max_row
+    # total + porcentajes con fórmulas (A=Empresa B=Sector C=Meses D=Prod E=NDist F=Exp G=%)
+    first = hrow + 1
+    last = ws.max_row
+    ws.append(["TOTAL", "", "", f"=SUM(D{first}:D{last})", f"=SUM(E{first}:E{last})",
+               f"=SUM(F{first}:F{last})", None])
+    trow = ws.max_row
+    for i, e in enumerate(universo):
+        rr = first + i
+        ws.cell(rr, 7).value = f"=IF($F${trow}=0,0,F{rr}/$F${trow})"
+        ws.cell(rr, 7).number_format = "0.0%"
+    ws.cell(trow, 7).value = f"=IF($F${trow}=0,0,SUM(F{first}:F{last})/$F${trow})"
+    ws.cell(trow, 7).number_format = "0.0%"
+    for c in range(1, 8):
+        ws.cell(trow, c).font = Font(name="Calibri", bold=True)
+    for rr in range(first, trow + 1):
+        ws.cell(rr, 4).number_format = "#,##0.00"
+        ws.cell(rr, 6).number_format = "#,##0"
+    widths = [26, 13, 20, 22, 13, 22, 22]
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = f"A{hrow + 1}"
+```
+
+**3.2 — Quitar el A2 de cada hoja-de-empresa** (lo que hoy dice "Producción Total: X TMF · AUM - SIT: S/ Y · Asignación: tmf_share" — lo reemplazo por el dato que sí vale la pena mostrar: el "Meses Considerados" ya correcto por empresa):
+
+**BUSCAR:**
+```python
+        m = smeta(e)
+        ws["A1"] = f"{e} — {m['peso']} por distrito y exposición asignada"
+        ws["A1"].font = title_font
+        ws["A2"] = (f"Producción Total: {sub['tmf'].sum():,.2f} {m['unidad']}   ·   "
+                    f"AUM - SIT: S/ {exp.get(e,0):,.0f}   ·   "
+                    f"Asignación: {METODO_ASIGNACION}")
+        ws["A2"].font = sub_font
+        ws["A3"] = f"Meses de producción considerados: {_etiqueta_meses_considerados()}"
+        ws["A3"].font = sub_font
+```
+**REEMPLAZAR:**
+```python
+        m = smeta(e)
+        ws["A1"] = f"{e} - {m['peso']} por distrito y exposición asignada"
+        ws["A1"].font = title_font
+        ws["A2"] = f"Meses Considerados: {_etiqueta_meses_empresa(e)}"
+        ws["A2"].font = sub_font
+```
+
+## 4) Quitar A2 en "Riesgos Climáticos - {periodo}.xlsx"
+
+**BUSCAR:**
+```python
+    ws["A1"] = "Riesgos Climáticos - Activos Físicos y Riesgo CENEPRED"; ws["A1"].font = F_TIT
+    ws["A2"] = (f"Periodo {periodo} - Generado {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                f" - TC USD {fxv}"); ws["A2"].font = F_SUB
+```
+**REEMPLAZAR:**
+```python
+    ws["A1"] = "Riesgos Climáticos - Activos Físicos y Riesgo CENEPRED"; ws["A1"].font = F_TIT
+```
+
+## 5) Quitar los guiones largos "—" de los outputs
+
+Son puramente cosméticos (van dentro de strings de título/comentarios), así que no hace falta ir bloque por bloque: en tu editor, Ctrl+H con **"Reemplazar todo"**:
+1. Buscar `—` (el carácter em-dash literal) → reemplazar por `-`.
+2. Buscar `\u2014` (el escape, aparece 6 veces como *fallback* de mitigante/score "s/d") → reemplazar por `-`.
+
+Ninguno de los dos cambia lógica (son solo texto que termina en celdas Excel/HTML).
+
+## 6) Issuers sin cobertura (alias en CONFIG)
+
+**6.1 — `EQUIV_EXPOSICION_FINANCIERO`** (agrega Banco de la Nación/COFIDE/Santander Consumer al universo financiero):
+
+**BUSCAR:**
+```python
+    "Santander Peru": "Santander Peru",
+    "Santander Consumer Bank": "Santander Consumer Bank",
+    "Banco Falabella": "Banco Falabella",
+}
+```
+**REEMPLAZAR:**
+```python
+    "Santander Peru": "Santander Peru",
+    "Santander Consumer Bank": "Santander Consumer Bank",
+    "Santander Consumer": "Santander Consumer Bank",   # alias: así aparece en Valorización
+    "Banco Falabella": "Banco Falabella",
+    "Banco de la Nación": "Banco de la Nación",
+    "COFIDE": "COFIDE",
+}
+```
+
+**6.2 — `EQUIV_BANCOS_GEO`** (para que Banco de la Nación resuelva geografía desde el B-2358, si el Holdings lo declara `Fuente=Banca`):
+
+**BUSCAR:**
+```python
+    "SANTANDER PERU": "SANTANDER PERU",
+}
+```
+**REEMPLAZAR:**
+```python
+    "SANTANDER PERU": "SANTANDER PERU",
+    "BANCO DE LA NACION": "BANCO DE LA NACION",
+}
+```
+
+**6.3 — `EQUIV_EMPRESAS_EXPOSICION`** (resto del universo — recién quedan *reconocidos*; Edelnor/Huascacocha/Telefónica necesitarán además su propia hoja de activos, ver nota abajo):
+
+**BUSCAR:**
+```python
+EQUIV_EMPRESAS_EXPOSICION = {
+    "Nexa Resources": "Nexa Resources Perú",
+}
+```
+**REEMPLAZAR:**
+```python
+EQUIV_EMPRESAS_EXPOSICION = {
+    "Nexa Resources": "Nexa Resources Perú",
+    # --- Alias para resolver "El nombre no está en el mapeo de equivalencias" ---
+    "Cumbra": "Aenza",   # TODO: confirma que Cumbra es el mismo footprint físico que Aenza (ex-GyM); si tiene activos propios, dale su propia fila en EMPRESAS_HOJA en vez de este alias.
+    "Edelnor S.A.A.": "Edelnor S.A.A.",            # TODO: falta hoja de activos propia (ver nota)
+    "Huascacocha Finance Limited": "Huascacocha Finance Limited",  # TODO: falta hoja de activos propia (ver nota)
+    "Telefónica del Perú": "Telefónica del Perú",  # TODO: falta hoja de activos propia (ver nota)
+}
+```
+
+**6.4 — Alias de nombre completo para issuers que YA estaban en `EMPRESAS_HOJA` pero con el nombre corto** (Intursa y Pluz Energía — ya los tenías mapeados, pero con la razón social completa que trae Valorización el match exacto fallaba):
+
+**BUSCAR:**
+```python
+    {"hoja": "Pluz Energia",     "empresa": "Pluz Energía", "sector": SECTOR_UTILITIES, "exp": ["Pluz Energía"]},
+```
+**REEMPLAZAR:**
+```python
+    {"hoja": "Pluz Energia",     "empresa": "Pluz Energía", "sector": SECTOR_UTILITIES, "exp": ["Pluz Energía", "Pluz Energía Perú S.A.A", "Pluz Energía Perú S.A.A."]},
+```
+
+**BUSCAR:**
+```python
+    {"hoja": "Intursa",          "empresa": "Intursa",      "sector": SECTOR_CONSUMO,
+     "exp": ["Inversiones Nacionales de Turismo", "Intursa"]},
+```
+**REEMPLAZAR:**
+```python
+    {"hoja": "Intursa",          "empresa": "Intursa",      "sector": SECTOR_CONSUMO,
+     "exp": ["Inversiones Nacionales de Turismo", "Inversiones Nacionales de Turismo S.A.", "Intursa"]},
+```
+
+**Pendiente de tu lado (no es de código):** para que Edelnor, Huascacocha Finance Limited y Telefónica del Perú lleguen a tener activo físico mapeado (y no solo "reconocidos"), necesitan una fila propia en `EMPRESAS_HOJA` apuntando a una hoja de ubicaciones en el Excel principal — igual que Aenza/Alicorp/etc. — porque ninguno sale de BD Minería/Construcción/Utilities. Avísame los activos físicos de cada uno (centrales, plantas, torres, oficinas) y te armo esa hoja/fila.
+
+## 7) Por qué Rutas de Lima sale distinto a MiBanco/Santander Perú — y el fix de ambos
+
+**Rutas de Lima** ("Reconocido y con score, pero sin AUM/activo físico mapeado"): su hoja propia SÍ está generando distritos con score CENEPRED (por eso "con score"), pero el AUM no cruza — lo más probable es que en "Valorización de Instrumentos" el nombre exacto (columna "Nombre (G&P)") no sea literalmente `"Rutas de Lima"` sino con razón social (p.ej. `"Rutas de Lima S.A."`), y el match en `_equiv_exposicion_all()` es EXACTO (no por substring), igual que el bug de Intursa/Pluz Energía de arriba. Revisa el nombre exacto en Valorización y agrégalo al `"exp"` de su fila en `EMPRESAS_HOJA`:
+
+**BUSCAR:**
+```python
+    {"hoja": "Rutas de Lima",    "empresa": "Rutas de Lima","sector": SECTOR_INFRA,  "exp": ["Rutas de Lima"]},
+```
+**REEMPLAZAR:**
+```python
+    {"hoja": "Rutas de Lima",    "empresa": "Rutas de Lima","sector": SECTOR_INFRA,
+     "exp": ["Rutas de Lima", "Rutas de Lima S.A.", "Rutas de Lima S.A.C."]},   # TODO: deja solo el que calce EXACTO con "Nombre (G&P)" en Valorización
+```
+
+**MiBanco / Santander Perú** ("sin AUM ni activo físico: no llegó a 'districts'"): acá sí es un bug de código. Cuando `Fuente="Banca"` en Holdings, el script filtra `geo_bancos["banco_n"]` por las claves de la columna "Banco" de Holdings usando `norm()`, que **no quita espacios** — si en Holdings el banco está escrito como `"Mi Banco"` (dos palabras) y en `EQUIV_BANCOS_GEO` la clave canónica es `"MIBANCO"` (una palabra), `norm()` deja `"MI BANCO"` vs `"MIBANCO"`: **no matchean**, el `df_geo` sale vacío, se descarta todo ese renglón (`continue`) y por eso ni AUM ni distrito ni score llegan a existir para ese emisor — exactamente el síntoma que describes. El propio script ya usa `norm_fuerte()` (que sí ignora espacios/puntuación) en otras partes para este mismo tipo de problema con nombres de bancos/indicadores SBS; aplicamos lo mismo aquí:
+
+**BUSCAR:**
+```python
+    eq_norm = {norm(k): v for k, v in EQUIV_BANCOS_GEO.items()}
+    df["banco"] = df["titular"].apply(lambda t: eq_norm.get(norm(t)))
+    no_map = sorted(set(str(t).strip() for t in df.loc[df["banco"].isna(), "titular"].dropna()))
+    if no_map:
+        log("Bancos en el resumen NO mapeados (se omiten). Si alguno debe incluirse, "
+            "agrégalo a EQUIV_BANCOS_GEO en CONFIG:", "WARN")
+        for b in no_map:
+            log(f"      · '{b}'", "WARN")
+    df = df[df["banco"].notna()].copy()
+    df["banco_n"] = df["banco"].apply(norm)
+```
+**REEMPLAZAR:**
+```python
+    eq_norm = {norm_fuerte(k): v for k, v in EQUIV_BANCOS_GEO.items()}
+    df["banco"] = df["titular"].apply(lambda t: eq_norm.get(norm_fuerte(t)))
+    no_map = sorted(set(str(t).strip() for t in df.loc[df["banco"].isna(), "titular"].dropna()))
+    if no_map:
+        log("Bancos en el resumen NO mapeados (se omiten). Si alguno debe incluirse, "
+            "agrégalo a EQUIV_BANCOS_GEO en CONFIG:", "WARN")
+        for b in no_map:
+            log(f"      · '{b}'", "WARN")
+    df = df[df["banco"].notna()].copy()
+    # NUEVO: norm_fuerte en vez de norm (ignora espacios/puntuación), para que
+    # variantes de escritura entre la hoja Holdings y EQUIV_BANCOS_GEO sí calcen.
+    df["banco_n"] = df["banco"].apply(norm_fuerte)
+```
+
+**BUSCAR:**
+```python
+                        claves = {norm(b) for b in h["bancos"]}
+                        df_geo = geo_bancos[geo_bancos["banco_n"].isin(claves)].copy()
+```
+**REEMPLAZAR:**
+```python
+                        # NUEVO: norm_fuerte (ver load_geografia_bancos) para tolerar
+                        # variaciones de escritura en la columna "Banco" de Holdings.
+                        claves = {norm_fuerte(b) for b in h["bancos"]}
+                        df_geo = geo_bancos[geo_bancos["banco_n"].isin(claves)].copy()
+```
+
+Si después de este fix MiBanco/Santander Perú siguen sin distrito, el problema ya no es de código sino de datos: revisa que el B-2358 resumen realmente traiga filas para esos dos bancos (a veces el resumen trimestral no incluye todas las entidades) — el log `"Bancos en el resumen NO mapeados"` te dirá exactamente qué texto trae el Excel si sigue sin calzar.
