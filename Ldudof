@@ -1,0 +1,35 @@
+Tienes razón, es un problema de orden: `SECTOR_OTROS` lo definí en el Bloque 1 (que cae cerca de la línea ~2890, en la sección EPU), pero `SECTOR_META` se define mucho antes, en la línea ~462. Python ejecuta el archivo de arriba hacia abajo, así que en ese punto `SECTOR_OTROS` todavía no existe.
+
+Solución: mueve la definición de `SECTOR_OTROS` para que quede **junto a los otros `SECTOR_*`**, antes de `SECTOR_META`.
+
+**Buscar (Ctrl+F):**
+```python
+SECTOR_COMUNIC = "Servicios de comunicaciones"   # NUEVO
+_META_PCT = {"peso": "Distribución", "unidad": "%", "activo": "Ubicaciones",
+             "detalle": "ubicación", "pseudo": "Distribución"}
+```
+
+**Reemplazar por:**
+```python
+SECTOR_COMUNIC = "Servicios de comunicaciones"   # NUEVO
+SECTOR_OTROS = "Otros"   # NUEVO (EPU) — movido aquí para que exista ANTES de SECTOR_META
+_META_PCT = {"peso": "Distribución", "unidad": "%", "activo": "Ubicaciones",
+             "detalle": "ubicación", "pseudo": "Distribución"}
+```
+
+Y en el **Bloque 1** que ya aplicaste, en la sección EPU (línea ~2890), quita o deja comentada la línea duplicada para no confundirte después:
+
+**Buscar:**
+```python
+# Nuevo sector para el aporte sintético del EPU (pediste "Otros").
+SECTOR_OTROS = "Otros"
+```
+
+**Reemplazar por:**
+```python
+# SECTOR_OTROS ahora se define arriba, junto a SECTOR_COMUNIC (antes de SECTOR_META).
+```
+
+Con esto `SECTOR_OTROS` queda disponible desde el principio del script y el resto de bloques (`SECTOR_META`, `ORDEN_SECTORES`, `SECTOR_ICONO`, `SECTOR_COLOR`, y el uso dentro de `_construir_epu_para_fen`/`main()`) lo van a encontrar sin problema, porque todos esos vienen después en el archivo.
+
+Corre de nuevo y dime si aparece otro `NameError` — dado que mezclamos bloques en varias zonas del script, es probable que haya 1 o 2 ajustes de orden más (por ejemplo, revisa que `EQUIV_EPU_TICKER` y las funciones `_encontrar_archivo_epu` / `_construir_epu_componentes_dinamico` del Bloque 1 queden **antes** de donde `main()` las llama, cosa que ya debería cumplirse si las pegaste en la sección EPU original, que está antes de `def main()`).
