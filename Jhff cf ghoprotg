@@ -1,0 +1,462 @@
+# -*- coding: utf-8 -*-
+"""
+Creditos_SBS.py
+===============
+Descarga el reporte mensual B-2358 de la SBS correspondiente al
+PERIODO MAS RECIENTE DISPONIBLE (o uno fijado manualmente), lo lee de
+forma robusta y consolida la jerarquia Empresa/Departamento/Provincia/
+Distrito/Total_Creditos en una base historica (CSV + XLSX) que se
+actualiza por periodo cada vez que corres el script.
+
+POR QUE FALLABA ANTES
+----------------------
+1) Los .XLS que entrega la SBS son "Excel 97-2003" con corrupcion o
+   variantes de formato que ni xlrd ni openpyxl toleran del todo
+   (por eso Excel los abre bien manualmente, pero las librerias
+   "puristas" de Python los rechazan).
+2) El script original decidia el motor de lectura SOLO por la
+   extension del archivo (".XLS" -> xlrd), sin verificar el
+   contenido real.
+
+FIX APLICADO
+------------
+- leer_archivo() prueba openpyxl, xlrd y lectura de tabla HTML, cada
+  uno en su propio try/except (uno que falle no tumba a los demas).
+- Si los tres fallan, como ULTIMO RECURSO se abre el archivo con
+  Excel real via COM (xlwings) -- Excel es mucho mas tolerante que
+  cualquier libreria pura de Python -- se re-guarda como .xlsx limpio
+  y se lee desde ahi. Esto cubre los casos "algo danados" que
+  mencionas.
+- El script ya NO recorre un rango de meses: descarga/procesa
+  UNICAMENTE el periodo mas reciente disponible al dia de hoy, salvo
+  que fijes MANUAL_PERIOD para forzar una excepcion puntual.
+"""
+
+from __future__ import annotations
+
+import sys
+import logging
+from pathlib import Path
+from datetime import datetime
+
+import requests
+import pandas as pd
+from openpyxl import load_workbook
+
+# ============================================================
+# INPUTS A MANIPULAR
+# ============================================================
+
+# None -> autodetecta el mes mas reciente disponible (recomendado).
+# Para forzar una excepcion puntual: (anio, mes), ej. (2026, 10)
+MANUAL_PERIOD: tuple[int, int] | None = None
+
+# Si MANUAL_PERIOD es None, cuantos meses hacia atras se prueba desde
+# el mes actual hasta encontrar el primero publicado por la SBS.
+MESES_ATRAS_MAXIMO = 6
+
+# Excepciones puntuales de nombre de carpeta en el portal SBS, por si
+# algun mes concreto usa una carpeta distinta a MONTH_FOLDER/_ALT.
+# Ej: {(2026, 9): "Set 2026"}
+EXCEPCIONES_CARPETA: dict[tuple[int, int], str] = {}
+
+BASE_DIR = Path(
+    r"Z:\Mesa de Inversiones\Bottom-Up\2 Proceso de Inversión Renta Fija"
+    r"\Corporates - Emisiones\Crédito - BU\3. ESG\21. TCFD\Reporte TCFD"
+    r"\Reporte TCFD\Mapeo de Distribución de Distritos - Riesgos Fisicos\Python"
+)
+INPUTS_DIR  = BASE_DIR / "Inputs"      # aqui se descarga el .XLS del periodo
+OUTPUT_DIR  = BASE_DIR / "Output"      # aqui se escribe la base consolidada
+OUTPUT_BASENAME = "BD Creditos SBS Distritos"  # sin extension
+
+BASE_URL   = "https://intranet2.sbs.gob.pe/estadistica/financiera"
+VERIFY_SSL = True
+
+FORZAR_REDESCARGA = True   # True = reemplaza el .XLS si ya existe en disco
+                            # (dejalo en True mientras depuras archivos
+                            # que pudieron quedar corruptos/truncados de
+                            # intentos previos; luego puedes poner False)
+
+USAR_EXCEL_COM_COMO_FALLBACK = True  # requiere xlwings + Microsoft Excel
+                                       # instalado (ultimo recurso de lectura)
+
+# Indices de columna del reporte SBS (0-based): A=0 ... R=17
+COL_EMPRESA, COL_DPTO, COL_PROVINCIA, COL_DISTRITO, COL_TOTAL = 0, 1, 2, 3, 17
+DATA_START_IDX = 7            # fila 8 de Excel (0-based)
+HEADER_IDX = 5                 # fila 6 de Excel (0-based)
+TOTAL_GENERAL_TEXT = "total general"
+# ============================================================
+
+MONTH_ABBR = {1:"en",2:"fe",3:"ma",4:"ab",5:"my",6:"jn",7:"jl",8:"ag",9:"se",10:"oc",11:"no",12:"di"}
+MONTH_FOLDER = {1:"Enero",2:"Febrero",3:"Marzo",4:"Abril",5:"Mayo",6:"Junio",
+                7:"Julio",8:"Agosto",9:"Setiembre",10:"Octubre",11:"Noviembre",12:"Diciembre"}
+MONTH_FOLDER_ALT = {9: "Septiembre"}  # variante ortografica de respaldo
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+EQUIVALENCIAS_BANCOS = {
+    "BANCO DE CREDITO*": "BANCO DE CREDITO",
+    "MIBANCO*": "MIBANCO",
+    "BANCOM2": "BANCOM",
+    "ICBC PERU BANK S,A,": "ICBC PERU BANK S.A.",
+}
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)-8s | %(message)s",
+                     handlers=[logging.StreamHandler(sys.stdout)])
+log = logging.getLogger(__name__)
+
+
+def normalizar_banco(nombre: str) -> str:
+    return EQUIVALENCIAS_BANCOS.get(nombre, nombre)
+
+
+# ------------------------------------------------------------
+# 1. DESCARGA (solo el periodo solicitado)
+# ------------------------------------------------------------
+
+def download_month(year: int, month: int, session: requests.Session, dest_dir: Path):
+    """Descarga el reporte del mes. Devuelve (ok, path, detalle)."""
+    abbr = MONTH_ABBR[month]
+    filename = f"B-2358-{abbr}{year}.XLS"
+    path = dest_dir / filename
+
+    if path.exists() and not FORZAR_REDESCARGA:
+        return True, path, "ya existia en disco"
+
+    folders = []
+    if (year, month) in EXCEPCIONES_CARPETA:
+        folders.append(EXCEPCIONES_CARPETA[(year, month)])
+    folders.append(MONTH_FOLDER[month])
+    if month in MONTH_FOLDER_ALT:
+        folders.append(MONTH_FOLDER_ALT[month])
+
+    last_err = None
+    for folder in folders:
+        url = f"{BASE_URL}/{year}/{folder}/{filename}"
+        try:
+            resp = session.get(url, headers=HEADERS, timeout=25, verify=VERIFY_SSL)
+        except requests.RequestException as e:
+            last_err = f"red: {e}"
+            continue
+
+        if resp.status_code != 200:
+            last_err = f"status={resp.status_code}"
+            continue
+
+        content = resp.content
+        if len(content) < 500:
+            last_err = "respuesta vacia/demasiado corta (posible pagina de error)"
+            continue
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+        return True, path, None
+
+    return False, None, last_err
+
+
+def determinar_periodo_a_usar(session: requests.Session):
+    """
+    Devuelve (anio, mes, path) del periodo a procesar:
+    - Si MANUAL_PERIOD esta fijado, usa exactamente ese mes (falla si
+      no esta disponible).
+    - Si no, parte del mes actual y retrocede mes a mes hasta
+      encontrar el primero publicado por la SBS (normalmente el mes
+      anterior o el sub-anterior, por el rezago habitual del
+      regulador).
+    """
+    if MANUAL_PERIOD is not None:
+        anio, mes = MANUAL_PERIOD
+        ok, path, detalle = download_month(anio, mes, session, INPUTS_DIR)
+        print(f"[MANUAL_PERIOD] {MONTH_FOLDER[mes]} {anio}: "
+              f"{'disponible' if ok else 'NO DISPONIBLE'} ({detalle or 'OK'})")
+        if not ok:
+            raise RuntimeError(f"MANUAL_PERIOD={MANUAL_PERIOD} no esta disponible: {detalle}")
+        return anio, mes, path
+
+    hoy = datetime.today()
+    y, m = hoy.year, hoy.month
+    for intento in range(MESES_ATRAS_MAXIMO + 1):
+        ok, path, detalle = download_month(y, m, session, INPUTS_DIR)
+        if ok:
+            print(f"Periodo seleccionado: {MONTH_FOLDER[m]} {y} ({detalle or 'descargado'})")
+            return y, m, path
+        print(f"{MONTH_FOLDER[m]} {y}: NO DISPONIBLE ({detalle}) -> probando mes anterior")
+        m -= 1
+        if m == 0:
+            m, y = 12, y - 1
+
+    raise RuntimeError(
+        f"No se encontro ningun periodo publicado en los ultimos {MESES_ATRAS_MAXIMO} meses."
+    )
+
+
+# ------------------------------------------------------------
+# 2. LECTURA ROBUSTA (openpyxl -> xlrd -> html -> Excel COM)
+# ------------------------------------------------------------
+
+def leer_archivo(path: Path) -> list[tuple]:
+    """
+    Prueba motores de lectura en orden, cada uno en su propio
+    try/except: si uno falla (archivo truncado/corrupto, variante
+    rara de formato) se sigue probando con los demas en vez de dejar
+    escapar el error crudo. Como ULTIMO RECURSO, si todo lo anterior
+    falla y USAR_EXCEL_COM_COMO_FALLBACK esta activo, se abre el
+    archivo con Excel real (via xlwings/COM), que tolera archivos
+    "algo danados" que las librerias puras rechazan, y se re-lee
+    desde la copia limpia que Excel genera.
+    """
+    errores = []
+    for nombre, fn in (("openpyxl", _leer_openpyxl), ("xlrd", _leer_xlrd), ("html", _leer_html)):
+        try:
+            filas = fn(path)
+            if filas:
+                return filas
+            errores.append(f"{nombre}: devolvio 0 filas")
+        except Exception as e:
+            errores.append(f"{nombre}: {e}")
+
+    if USAR_EXCEL_COM_COMO_FALLBACK:
+        try:
+            destino = _convertir_con_excel(path)
+            filas = _leer_openpyxl(destino)
+            if filas:
+                return filas
+            errores.append("excel_com: 0 filas tras conversion")
+        except Exception as e:
+            errores.append(f"excel_com: {e}")
+
+    raise RuntimeError(f"ningun motor pudo leer '{path.name}' -> " + " || ".join(errores))
+
+
+def _leer_openpyxl(path: Path) -> list[tuple]:
+    wb = load_workbook(str(path), read_only=True, data_only=True)
+    ws = wb.worksheets[0]
+    filas = [tuple(r) for r in ws.iter_rows(values_only=True)]
+    wb.close()
+    return filas
+
+
+def _leer_xlrd(path: Path) -> list[tuple]:
+    import xlrd
+    for fmt_info in (True, False):
+        try:
+            wb = xlrd.open_workbook(str(path), formatting_info=fmt_info)
+            hoja = wb.sheets()[0]
+            filas = []
+            for ri in range(hoja.nrows):
+                fila = []
+                for ci in range(hoja.ncols):
+                    cell = hoja.cell(ri, ci)
+                    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                        fila.append(None)
+                    elif cell.ctype == xlrd.XL_CELL_TEXT:
+                        v = cell.value.strip()
+                        fila.append(v if v else None)
+                    else:
+                        fila.append(cell.value)
+                filas.append(tuple(fila))
+            return filas
+        except Exception:
+            continue
+    raise RuntimeError(f"xlrd no pudo abrir: {path}")
+
+
+def _leer_html(path: Path) -> list[tuple]:
+    """Algunos reportes SBS llegan como tabla HTML/MHTML disfrazada de .XLS."""
+    tablas = pd.read_html(str(path), header=None)
+    df = max(tablas, key=len)  # la tabla mas grande suele ser la de datos
+    return [tuple(r) for r in df.itertuples(index=False, name=None)]
+
+
+def _convertir_con_excel(path: Path) -> Path:
+    """
+    Abre el archivo con Excel real (xlwings/COM) y lo re-guarda como
+    .xlsx limpio. Excel es mucho mas tolerante que xlrd/openpyxl con
+    archivos "Excel 97-2003" ligeramente corruptos o con formatos
+    atipicos (HTML/MHTML/SYLK disfrazados de .xls). Requiere Windows
+    + Microsoft Excel instalado.
+    """
+    import xlwings as xw
+    destino = path.with_name(path.stem + "_convertido.xlsx")
+    app = xw.App(visible=False, add_book=False)
+    try:
+        app.display_alerts = False
+        app.screen_updating = False
+        wb = app.books.open(str(path))
+        wb.save(str(destino))
+        wb.close()
+    finally:
+        app.quit()
+    return destino
+
+
+# ------------------------------------------------------------
+# 3. EXTRACCION DE JERARQUIA (regla de oro del reporte SBS)
+# ------------------------------------------------------------
+
+def detectar_columna_total(filas: list[tuple]) -> int:
+    if HEADER_IDX >= len(filas):
+        return COL_TOTAL
+    for idx, val in enumerate(filas[HEADER_IDX]):
+        if val is None:
+            continue
+        txt = str(val).upper()
+        if "TOTAL" in txt and "CR" in txt:
+            return idx
+    return COL_TOTAL
+
+
+def _str_limpio(v):
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s if s else None
+
+
+def _es_total_general(fila: tuple) -> bool:
+    a = _str_limpio(fila[0]) if fila else None
+    return a is not None and a.lower() == TOTAL_GENERAL_TEXT
+
+
+def construir_dataframe(filas: list[tuple], col_total: int, year: int, month: int) -> pd.DataFrame:
+    """
+    Forward-fill en las columnas jerarquicas (A,B,C,D) e incluye TODAS
+    las filas de datos (incluso con A=B=C=D=None, oficinas reales sin
+    geo en la fuente). Se descarta solo la fila 'Total general' y las
+    de metadatos previas a DATA_START_IDX.
+    """
+    n_min = max(COL_EMPRESA, COL_DPTO, COL_PROVINCIA, COL_DISTRITO, col_total) + 1
+    ultimo = {"Empresa": None, "Departamento": None, "Provincia": None, "Distrito": None}
+    registros = []
+
+    for fila_raw in filas[DATA_START_IDX:]:
+        fila = list(fila_raw) + [None] * max(0, n_min - len(fila_raw))
+        if _es_total_general(fila_raw):
+            continue
+
+        if (v := _str_limpio(fila[COL_EMPRESA])):
+            ultimo["Empresa"] = normalizar_banco(v)
+        if (v := _str_limpio(fila[COL_DPTO])):
+            ultimo["Departamento"] = v
+        if (v := _str_limpio(fila[COL_PROVINCIA])):
+            ultimo["Provincia"] = v
+        if (v := _str_limpio(fila[COL_DISTRITO])):
+            ultimo["Distrito"] = v
+
+        raw_total = fila[col_total]
+        if raw_total is None:
+            continue
+        try:
+            total = float(raw_total)
+        except (ValueError, TypeError):
+            continue
+
+        registros.append({
+            "Periodo": f"{year}{month:02d}",
+            "Empresa": ultimo["Empresa"],
+            "Departamento": ultimo["Departamento"],
+            "Provincia": ultimo["Provincia"],
+            "Distrito": ultimo["Distrito"],
+            "Total_Creditos": total,
+        })
+
+    return pd.DataFrame(registros)
+
+
+def _extraer_total_general(filas: list[tuple], col_total: int):
+    for fila in reversed(filas):
+        if _es_total_general(fila):
+            try:
+                return float(fila[col_total])
+            except (TypeError, ValueError, IndexError):
+                return None
+    return None
+
+
+def procesar_archivo(path: Path, year: int, month: int):
+    try:
+        filas = leer_archivo(path)
+    except Exception as e:
+        log.error("No se pudo leer %s: %s", path.name, e)
+        return None
+
+    col_total = detectar_columna_total(filas)
+    df = construir_dataframe(filas, col_total, year, month)
+    if df.empty:
+        log.warning("%s: no se extrajeron filas de datos.", path.name)
+        return None
+
+    calculado = df["Total_Creditos"].sum()
+    archivo = _extraer_total_general(filas, col_total)
+    if archivo is not None:
+        diff = abs(calculado - archivo)
+        estado = "OK" if diff < 1.0 else f"DIFERENCIA {diff:,.4f}"
+        log.info(f"{path.name}: calculado={calculado:,.2f} | archivo={archivo:,.2f} | {estado}")
+    else:
+        log.info(f"{path.name}: total calculado={calculado:,.2f} (sin 'Total general' de referencia)")
+
+    return df
+
+
+# ------------------------------------------------------------
+# 4. CONSOLIDACION HISTORICA (acumula por periodo entre corridas)
+# ------------------------------------------------------------
+
+def cargar_historico(output_xlsx: Path) -> pd.DataFrame:
+    cols = ["Periodo", "Empresa", "Departamento", "Provincia", "Distrito", "Total_Creditos"]
+    if output_xlsx.exists():
+        try:
+            df = pd.read_excel(output_xlsx, dtype={"Periodo": str})
+            return df[cols] if set(cols).issubset(df.columns) else pd.DataFrame(columns=cols)
+        except Exception as e:
+            log.warning("No se pudo leer la base historica existente (%s); se reconstruye.", e)
+    return pd.DataFrame(columns=cols)
+
+
+def actualizar_historico(historico: pd.DataFrame, periodo: str, df_nuevo: pd.DataFrame) -> pd.DataFrame:
+    historico = historico[historico["Periodo"] != periodo]
+    out = pd.concat([historico, df_nuevo], ignore_index=True)
+    return out.sort_values(["Periodo", "Empresa", "Departamento", "Provincia", "Distrito"]).reset_index(drop=True)
+
+
+def exportar(df: pd.DataFrame, output_dir: Path, basename: str):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ruta_csv = output_dir / f"{basename}.csv"
+    ruta_xlsx = output_dir / f"{basename}.xlsx"
+    df.to_csv(ruta_csv, index=False, encoding="utf-8-sig")
+    with pd.ExcelWriter(ruta_xlsx, engine="openpyxl") as w:
+        df.to_excel(w, index=False, sheet_name="Consolidado")
+    log.info("Exportado -> %s", ruta_xlsx)
+    log.info("Exportado -> %s", ruta_csv)
+
+
+# ------------------------------------------------------------
+# 5. PIPELINE PRINCIPAL
+# ------------------------------------------------------------
+
+def main():
+    session = requests.Session()
+    anio, mes, path = determinar_periodo_a_usar(session)
+
+    df = procesar_archivo(path, anio, mes)
+    if df is None or df.empty:
+        print("\nNo se pudo extraer data del archivo del periodo seleccionado "
+              f"({MONTH_FOLDER[mes]} {anio}). Revisa el detalle del error arriba.")
+        return
+
+    periodo = f"{anio}{mes:02d}"
+    output_xlsx = OUTPUT_DIR / f"{OUTPUT_BASENAME}.xlsx"
+    historico = cargar_historico(output_xlsx)
+    historico = actualizar_historico(historico, periodo, df)
+    exportar(historico, OUTPUT_DIR, OUTPUT_BASENAME)
+
+    print("\n" + "=" * 60)
+    print(f"Periodo procesado: {MONTH_FOLDER[mes]} {anio}")
+    print(f"Filas del periodo: {len(df):,} | Total creditos: {df['Total_Creditos'].sum():,.2f}")
+    print(f"Base consolidada: {len(historico):,} filas totales | "
+          f"{historico['Periodo'].nunique()} periodo(s) acumulado(s)")
+
+
+if __name__ == "__main__":
+    main()
