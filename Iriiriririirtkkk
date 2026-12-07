@@ -1,0 +1,482 @@
+Trabajé directamente sobre tu script (8692 líneas) y sobre el Excel que adjuntaste para entender su estructura real antes de proponer nada. Te explico primero qué encontré, y después te dejo los bloques de reemplazo (vía Ctrl+F) en el orden en que deberías aplicarlos.
+
+## Lo que confirmé en el Excel "EPU US.xlsx"
+
+Tu archivo trae `Ticker` en **columna E** y `Market Value (%)` en **columna F**, exactamente como dijiste. Las filas sin Ticker son subtotales de sector (ignorarlas) y las dos filas bajo "Not Classified" (`USD`, `MESZ6`) son caja/futuros, no emisores — mi solución las excluye automáticamente por no tener equivalencia.
+
+## Lo que confirmé en tu script (puntos clave que cambian el enfoque)
+
+1. **`EQUIV_EMPRESAS_PRODUCCION` (línea 153) está MUERTO** — no lo usa ningún flujo de `main()`. El mapeo real de TITULAR→canónico que sí se usa es **`EQUIV_MINERAS_MENSUAL`** (línea 669), consumido por `load_produccion()`, que es la función que realmente llama `main()` (línea 8301).
+2. **"Southern" ya está en `EMPRESAS_CANONICAS` pero NO está en `EQUIV_MINERAS_MENSUAL`** → hoy en día Southern no recibe ninguna fila de producción y por lo tanto **no tiene score real**, pese a que el comentario de `_construir_epu_para_fen` lo cita como ejemplo de "huella física sin AUM directo". Esto hay que arreglarlo también, o SCCO seguirá sin score.
+3. **El motor de scores (`_calc_scores_py`, línea 6164, y todas las tablas que lo consumen) es 100% genérico**: itera `districts[*]["aportes"]` por nombre de emisor, sin depender de `universo`. Esto es una buena noticia: si logro que "EPU" aparezca como un `aporte` dentro de `districts` (con su `sector`), el Score MM/Inundación/Sequía/Global/Ajustado se calculará solo, igual que para cualquier otro emisor — **no hace falta tocar `export_excel` ni los dashboards HTML**.
+4. **Hoy la inyección de EPU (`_construir_epu_para_fen`) es exclusiva del chart FEN** y nunca toca el `districts` que usan `export_excel` ni el dashboard de Activos principal. Por eso EPU no aparece "en todos los outputs restantes" — hay que moverla a `main()`, antes de esos exports.
+
+Con eso, aquí están los bloques:
+
+---
+
+### BLOQUE 1 — Nueva config: carpeta/patrón dinámico del EPU + tabla de equivalencias Ticker→canónico + sector "Otros"
+
+**Buscar (Ctrl+F):**
+```python
+# ==============================================================================
+# EXCEPCIÓN EPU (ETF Perú) — SOLO para el dashboard FEN, no toca el resto.
+# ==============================================================================
+EPU_ISIN = "US4642898427"
+# % de reparto del AUM del EPU entre sus principales subyacentes peruanos.
+# Las keys deben calzar EXACTO con el nombre canónico usado en 'districts'
+# (el mismo que EMPRESAS_CANONICAS / EMPRESAS_HOJA / Holdings ya usan).
+EPU_COMPONENTES = {
+    "Credicorp":     0.2646,
+    "Southern":      0.2035,
+    "Ferreycorp":    0.0336,
+    "Buenaventura":  0.0326,
+    "Hochschild":    0.0321,
+    "IFS":           0.0313,
+    "Falabella Perú":0.0293,
+    "Laureate":      0.0283,
+    "Volcan":        0.0275,   # OJO: tu universo usa "Volcan" (sin tilde), no "Volcán"
+    "Cerro Verde":   0.0271,
+}
+```
+
+**Reemplazar por:**
+```python
+# ==============================================================================
+# EPU (ETF iShares MSCI Peru) — composición DINÁMICA + integración al pipeline
+# principal (ya NO es exclusiva del chart FEN; aparece como un emisor más, en
+# sector "Otros", en Excel y en todos los HTML, porque el motor de scores
+# (_calc_scores_py) es genérico sobre 'districts[*]["aportes"]").
+# ==============================================================================
+EPU_ISIN = "US4642898427"
+
+# Carpeta donde cae cada mes el archivo "<YYYYMM>...EPU US.xlsx" (MSCI).
+EPU_COMPOSICION_DIR = (
+    r"Z:\Mesa de Inversiones\Bottom-Up\2 Proceso de Inversión Renta Fija"
+    r"\Corporates - Emisiones\Crédito - BU\3. ESG\9. ESG Manager - MSCI"
+    r"\1.Data Histórica\Dataset\Comparables"
+)
+EPU_COMPOSICION_PATTERNS = ["*EPU*US*.xls*", "*EPU US*.xls*", "*EPU_US*.xls*"]
+_RX_EPU_YYYYMM = re.compile(r"(20\d{2})(0[1-9]|1[0-2])")
+
+# Nuevo sector para el aporte sintético del EPU (pediste "Otros").
+SECTOR_OTROS = "Otros"
+
+# --- Equivalencia Ticker (col E del archivo EPU US.xlsx) -> nombre CANÓNICO ---
+# usado en EMPRESAS_CANONICAS / EMPRESAS_UTIL_CANONICAS / EMPRESAS_CONS_CANONICAS /
+# EQUIV_EXPOSICION_FINANCIERO / EMPRESAS_HOJA. Un ticker con valor None significa
+# "sí lo reconozco, pero hoy no tengo huella física para él" (se excluye del
+# reparto sin generar WARN). Un ticker AUSENTE del dict sí genera WARN (para que
+# lo revises y decidas si merece entrar).
+EQUIV_EPU_TICKER = {
+    # --- Minería (ya canónicos y con producción en EQUIV_MINERAS_MENSUAL) ---
+    "HOC":      "Hochschild",
+    "BVN":      "Buenaventura",
+    "VOLCABC1": "Volcan",
+    "CVERDEC1": "Cerro Verde",
+    "SCCO":     "Southern",   # OJO: hoy "Southern" no tiene fila en
+                              # EQUIV_MINERAS_MENSUAL -> sin footprint real.
+                              # Ver BLOQUE 3 para corregirlo.
+
+    # --- Minería FUERA de la cartera (sin fila en "Valorización"); solo footprint físico ---
+    "PAAS": "Pan American Silver",  # mina "PAN AMERICAN SILVER HUARON" -> ver BLOQUE 3
+    "FVI":  "Fortuna Mining",       # mina "BATEAS" -> ver BLOQUE 3
+    # "1208": "MMG",   # TODO: MMG Ltd opera Las Bambas en Perú. Descomenta y agrega
+                       # "MMG" a EMPRESAS_CANONICAS + su titular EXACTO (p.ej.
+                       # "MINERA LAS BAMBAS S.A.") a EQUIV_MINERAS_MENSUAL antes.
+
+    # --- Streaming/royalty: no operan mina propia en Perú, no tienen footprint directo ---
+    "TFPM": None,   # Triple Flag Precious Metals
+    "WPM":  None,   # Wheaton Precious Metals
+
+    # --- Financiero / Consumo / Infraestructura (ya canónicos o en EMPRESAS_HOJA) ---
+    "BAP":      "Credicorp",
+    "BBVAC1":   "BBVA",
+    "IFS":      "IFS",
+    "FERREYC1": "Ferreycorp",
+    "AUNA":     "Auna",
+    "INRETC1":  "Inretail Peru Corp",
+    "LAUR":     "Laureate",         # TODO: descomenta la hoja "Laureate" en EMPRESAS_HOJA
+    "FALAB":    "Falabella Perú",   # TODO: descomenta la hoja "Falabella Peru" en EMPRESAS_HOJA
+    "IPCHBC1":  "Puerto Chancay",   # TODO: confirma que Inversiones Portuarias Chancay = Puerto Chancay
+
+    # --- Construcción / Materiales ---
+    "CPACASC1": "Pacasmayo",
+    "CORAREI1": None,   # Corp. Aceros Arequipa: sin sector/hoja de activos propia aún
+
+    # --- Sin footprint mapeado todavía (agrega hoja en EMPRESAS_HOJA cuando la tengas) ---
+    "PARAUCO":  None,   # Parque Arauco (malls)
+    "ISA":      None,   # Interconexión Eléctrica SA (transmisión, no está en EMPRESAS_UTIL_CANONICAS)
+    "CASAGRC1": None,   # Casa Grande SAA
+    "ENTEL":    None,   # Empresa Nacional de Telecomunicaciones (Chile)
+
+    # --- No son emisores (caja / futuros de "Not Classified") ---
+    "USD":   None,
+    "MESZ6": None,
+}
+
+
+def _encontrar_archivo_epu(folder=None, patterns=None):
+    """Busca 'YYYYMM...EPU US.xlsx' en 'folder' y devuelve la ruta del YYYYMM
+    más reciente (leído del NOMBRE del archivo, no del mtime del SO, para que
+    'año actual y mes más reciente' dependa del propio archivo). Si ningún
+    archivo trae YYYYMM reconocible, cae a find_file() normal (mtime)."""
+    folder = folder or EPU_COMPOSICION_DIR
+    patterns = patterns or EPU_COMPOSICION_PATTERNS
+    if not os.path.isdir(folder):
+        fatal(f"No existe la carpeta del archivo EPU US.xlsx:\n  {folder}")
+    candidatos = []
+    for n in os.listdir(folder):
+        if n.startswith("~$"):
+            continue
+        if not any(fnmatch.fnmatch(n.lower(), p.lower()) for p in patterns):
+            continue
+        m = _RX_EPU_YYYYMM.search(n)
+        if m:
+            yyyymm = int(m.group(1) + m.group(2))
+            candidatos.append((yyyymm, os.path.join(folder, n)))
+    if candidatos:
+        candidatos.sort(key=lambda t: t[0], reverse=True)
+        yyyymm_top, ruta = candidatos[0]
+        log(f"[EPU] Archivo de composición detectado: {os.path.basename(ruta)} "
+            f"(periodo {yyyymm_top}).")
+        return ruta
+    log("[EPU] Ningún archivo con YYYYMM reconocible en el nombre; se usa el "
+        "más reciente por fecha de modificación.", "WARN")
+    return find_file(folder, patterns, "Composición EPU US.xlsx")
+
+
+def _construir_epu_componentes_dinamico(epu_path=None):
+    """Lee el archivo EPU US.xlsx (col Ticker=E, col Market Value (%)=F), lo
+    traduce con EQUIV_EPU_TICKER y arma {canónico: peso_decimal}, agregando por
+    canónico cuando dos tickers mapean al mismo nombre. Reemplaza al antiguo
+    EPU_COMPONENTES hardcodeado."""
+    path = epu_path or _encontrar_archivo_epu()
+    raw = pd.read_excel(path, header=None)
+    hdr_row, _ = detect_header_row(raw, ["Ticker", "Market Value"], max_scan=5)
+    df = pd.read_excel(path, header=hdr_row)
+    cols = resolve_columns(df.columns, {
+        "ticker": (["Ticker"], "E"),
+        "peso":   (["Market Value (%)", "Market Value"], "F"),
+    })
+    df = df.rename(columns={cols["ticker"]: "ticker", cols["peso"]: "peso"})
+    df = df.dropna(subset=["ticker"])
+    df["ticker"] = df["ticker"].astype(str).str.strip()
+    df["peso"] = pd.to_numeric(df["peso"], errors="coerce").fillna(0.0)
+
+    comp, sin_equiv = {}, []
+    for _, r in df.iterrows():
+        tk, pct = r["ticker"], r["peso"]
+        if pct == 0:
+            continue
+        if tk not in EQUIV_EPU_TICKER:
+            sin_equiv.append(tk)
+            continue
+        canon = EQUIV_EPU_TICKER[tk]
+        if canon is None:      # reconocido, pero sin footprint físico -> se omite
+            continue
+        comp[canon] = comp.get(canon, 0.0) + pct / 100.0
+
+    if sin_equiv:
+        log(f"[EPU] Tickers SIN equivalencia en EQUIV_EPU_TICKER (quedan fuera del "
+            f"reparto; revisa si corresponde agregarlos): {sorted(set(sin_equiv))}",
+            "WARN")
+    log(f"[EPU] Composición leída de {os.path.basename(path)}: {len(comp)} "
+        f"emisor(es) canónico(s), suma de pesos usados = {sum(comp.values()):.4%}.")
+    return comp
+
+
+# Placeholder a nivel módulo; main() lo recalcula en cada corrida (ver BLOQUE 6).
+EPU_COMPONENTES = {}
+```
+
+---
+
+### BLOQUE 2 — Cambiar el sector hardcodeado "EPU" por `SECTOR_OTROS`
+
+**Buscar:**
+```python
+        if monto_epu > 0 or activos_epu:
+            aportes2.append({
+                "emisor": "EPU", "sector": "EPU",
+```
+
+**Reemplazar por:**
+```python
+        if monto_epu > 0 or activos_epu:
+            aportes2.append({
+                "emisor": "EPU", "sector": SECTOR_OTROS,
+```
+
+---
+
+### BLOQUE 3 — Universo de minería: arreglar Southern + agregar Pan American Silver (Huarón) y Fortuna Mining (Bateas)
+
+**Buscar:**
+```python
+# Empresas canónicas que son el universo de análisis (orden de reporte).
+EMPRESAS_CANONICAS = ["Buenaventura", "Volcan", "Minsur", "Nexa Resources Perú",
+                      "Hochschild", "Cerro Verde", "Hudbay", "Marcobre", "Southern"]
+```
+
+**Reemplazar por:**
+```python
+# Empresas canónicas que son el universo de análisis (orden de reporte).
+EMPRESAS_CANONICAS = ["Buenaventura", "Volcan", "Minsur", "Nexa Resources Perú",
+                      "Hochschild", "Cerro Verde", "Hudbay", "Marcobre", "Southern",
+                      "Pan American Silver", "Fortuna Mining"]   # NUEVO: via EPU, sin AUM directo
+```
+
+**Buscar:**
+```python
+EQUIV_MINERAS_MENSUAL = {
+    "NEXA CAJAMARQUILLA": "Nexa Resources Perú",
+    "NEXA EL PORVENIR": "Nexa Resources Perú",
+    "NEXA PERU": "Nexa Resources Perú",
+    "BUENAVENTURA": "Buenaventura",
+    "CERRO VERDE": "Cerro Verde",
+    "VOLCAN": "Volcan",
+    "ARES": "Hochschild",
+    "MINSUR": "Minsur",
+    "EL BROCAL": "Buenaventura",
+    "MARCOBRE": "Marcobre",
+    "HUDBAY": "Hudbay",
+}
+```
+
+**Reemplazar por:**
+```python
+EQUIV_MINERAS_MENSUAL = {
+    "NEXA CAJAMARQUILLA": "Nexa Resources Perú",
+    "NEXA EL PORVENIR": "Nexa Resources Perú",
+    "NEXA PERU": "Nexa Resources Perú",
+    "BUENAVENTURA": "Buenaventura",
+    "CERRO VERDE": "Cerro Verde",
+    "VOLCAN": "Volcan",
+    "ARES": "Hochschild",
+    "MINSUR": "Minsur",
+    "EL BROCAL": "Buenaventura",
+    "MARCOBRE": "Marcobre",
+    "HUDBAY": "Hudbay",
+    # --- NUEVO: faltaba, por eso Southern no tenía score pese a estar en
+    # EMPRESAS_CANONICAS. Verifica el texto EXACTO de la col TITULAR en la hoja
+    # "BD Prod" de BD Mineria.xlsm (imprime los valores únicos si no calza):
+    "SOUTHERN PERU": "Southern",
+    "SOUTHERN COPPER": "Southern",
+    "SOUTHERN": "Southern",
+    # --- NUEVO: emisores que llegan vía EPU, sin AUM directo en cartera ---
+    "PAN AMERICAN SILVER HUARON": "Pan American Silver",  # TODO: confirma el TITULAR exacto
+    "PAN AMERICAN SILVER": "Pan American Silver",
+    "BATEAS": "Fortuna Mining",                           # TODO: confirma el TITULAR exacto
+    "COMPAÑIA MINERA BATEAS": "Fortuna Mining",
+}
+```
+
+> ⚠️ Importante: estas 2-3 variantes por empresa son mi mejor estimación del texto que probablemente usa BD_Mineria.xlsm. `EQUIV_MINERAS_MENSUAL` matchea por **texto exacto normalizado** (sin tildes/mayúsculas), no por substring — si no calza ninguna, la empresa queda silenciosamente sin producción. Te recomiendo correr una vez:
+> ```python
+> import openpyxl
+> wb = openpyxl.load_workbook("ruta a BD_Mineria.xlsm", data_only=True)
+> print(sorted({c.value for c in wb["BD Prod"]["E"] if c.value}))
+> ```
+> y ajustar las claves de arriba contra esa lista.
+
+Si la unidad minera (p.ej. "HUARON", "BATEAS") no tiene geografía en el archivo "Producción metálica", agrégala a mano en `OVERRIDE_UNIDAD_UBIGEO` (mismo patrón que ya usas para Minsur/Volcan):
+
+**Buscar:**
+```python
+    ("Minsur",              norm("FRONTERA UNO")):  "",        # concesión sin ubicación pública clara -> CONFIRMAR
+    ("Volcan",              norm("MORADA")):        "",        # sin ubicación pública clara (prob. prov. Yauli) -> CONFIRMAR
+}
+```
+
+**Reemplazar por:**
+```python
+    ("Minsur",              norm("FRONTERA UNO")):  "",        # concesión sin ubicación pública clara -> CONFIRMAR
+    ("Volcan",              norm("MORADA")):        "",        # sin ubicación pública clara (prob. prov. Yauli) -> CONFIRMAR
+    # --- NUEVO (vía EPU): completa el UBIGEO de 6 dígitos tras confirmar el distrito ---
+    ("Pan American Silver", norm("HUARON")):  "",   # mina Huarón -> candidato: Huayllay, Pasco, Pasco -> CONFIRMAR
+    ("Fortuna Mining",      norm("BATEAS")):  "",   # mina Bateas -> candidato: Huachocolpa, Castrovirreyna, Huancavelica -> CONFIRMAR
+    ("Southern",            norm("TOQUEPALA")): "", # CONFIRMAR distrito exacto (Jorge Basadre, Tacna)
+    ("Southern",            norm("CUAJONE")):   "", # CONFIRMAR distrito exacto (Mariscal Nieto, Moquegua)
+}
+```
+
+---
+
+### BLOQUE 4 — Registrar el sector "Otros" en metadatos/orden/íconos/colores
+
+**Buscar:**
+```python
+SECTOR_META = {
+    SECTOR_MINERIA:     {"peso": "Producción", "unidad": "TMF",
+                         "activo": "Unidades mineras", "detalle": "mineral",
+                         "pseudo": None},
+```
+
+**Reemplazar por:**
+```python
+SECTOR_META = {
+    SECTOR_OTROS:       {"peso": "Distribución", "unidad": "%",
+                         "activo": "Activos subyacentes (ETF)", "detalle": "activo",
+                         "pseudo": "Distribución"},
+    SECTOR_MINERIA:     {"peso": "Producción", "unidad": "TMF",
+                         "activo": "Unidades mineras", "detalle": "mineral",
+                         "pseudo": None},
+```
+
+**Buscar:**
+```python
+ORDEN_SECTORES = [SECTOR_MINERIA, SECTOR_FINANCIERO, SECTOR_UTILITIES,
+                  SECTOR_CONSTRUCCION, SECTOR_CONSUMO, SECTOR_SALUD,
+                  SECTOR_INFRA, SECTOR_EDU, SECTOR_ENERGIA, SECTOR_COMUNIC]
+```
+
+**Reemplazar por:**
+```python
+ORDEN_SECTORES = [SECTOR_MINERIA, SECTOR_FINANCIERO, SECTOR_UTILITIES,
+                  SECTOR_CONSTRUCCION, SECTOR_CONSUMO, SECTOR_SALUD,
+                  SECTOR_INFRA, SECTOR_EDU, SECTOR_ENERGIA, SECTOR_COMUNIC,
+                  SECTOR_OTROS]
+```
+
+**Buscar:**
+```python
+SECTOR_ICONO = {
+    "Minería": "mina",
+    "Financiero": "banco",
+}
+# Color del ícono por sector (para distinguir en el mapa).
+SECTOR_COLOR = {
+    "Minería": "#8c5a2b",       # marrón mina
+    "Financiero": "#1E2E6E",    # azul AFP
+    "Utilities": "#16a085",     # verde-agua
+    "Construcción": "#7f8c8d",  # plomo cemento
+    "Consumo": "#c0392b",
+    "Salud": "#2980b9",
+    "Infraestructura": "#d35400",
+    "Educación": "#8e44ad",
+    "Energía": "#f39c12",
+    "Servicios de comunicaciones": "#00A0B0",   # cyan AFP
+}
+```
+
+**Reemplazar por:**
+```python
+SECTOR_ICONO = {
+    "Minería": "mina",
+    "Financiero": "banco",
+}
+# Color del ícono por sector (para distinguir en el mapa).
+SECTOR_COLOR = {
+    "Minería": "#8c5a2b",       # marrón mina
+    "Financiero": "#1E2E6E",    # azul AFP
+    "Utilities": "#16a085",     # verde-agua
+    "Construcción": "#7f8c8d",  # plomo cemento
+    "Consumo": "#c0392b",
+    "Salud": "#2980b9",
+    "Infraestructura": "#d35400",
+    "Educación": "#8e44ad",
+    "Energía": "#f39c12",
+    "Servicios de comunicaciones": "#00A0B0",   # cyan AFP
+    "Otros": "#95a5a6",         # gris neutro (EPU)
+}
+```
+
+---
+
+### BLOQUE 5 — `main()`: cargar la composición dinámica del EPU al inicio
+
+**Buscar:**
+```python
+    prod_path = find_file(PROD_MENSUAL_DIR, PROD_MENSUAL_PATTERNS, "BD Minería (BD Prod)")
+    risk_path = find_file(RISK_DIR, RISK_PATTERNS, "RIESGOS FÍSICOS (CENEPRED + Valorización)")
+    log(f"Producción : {prod_path}")
+    log(f"Riesgos    : {risk_path}")
+```
+
+**Reemplazar por:**
+```python
+    prod_path = find_file(PROD_MENSUAL_DIR, PROD_MENSUAL_PATTERNS, "BD Minería (BD Prod)")
+    risk_path = find_file(RISK_DIR, RISK_PATTERNS, "RIESGOS FÍSICOS (CENEPRED + Valorización)")
+    log(f"Producción : {prod_path}")
+    log(f"Riesgos    : {risk_path}")
+
+    # ---------- Composición dinámica del EPU (reemplaza el dict hardcodeado) ----------
+    global EPU_COMPONENTES
+    try:
+        epu_comp_path = _encontrar_archivo_epu()
+        log(f"EPU (composición): {epu_comp_path}")
+        EPU_COMPONENTES = _construir_epu_componentes_dinamico(epu_comp_path)
+    except Exception as _e_epu_comp:
+        EPU_COMPONENTES = {}
+        log(f"No se pudo leer la composición dinámica del EPU ({_e_epu_comp}); "
+            f"el EPU quedará sin aporte este corte.", "WARN")
+```
+
+---
+
+### BLOQUE 6 — `main()`: integrar EPU al `districts` principal (antes de export_excel y del dashboard de Activos)
+
+**Buscar:**
+```python
+    # ---------- FUSIÓN POR DISTRITO ----------
+    districts = merge_sectores(listas)
+
+    # ---------- clase de activo (RF/RV) y AUM de cartera ----------
+    exp_clase, aum_cartera = load_exposicion_clase(risk_path, sheet_val)
+```
+
+**Reemplazar por:**
+```python
+    # ---------- FUSIÓN POR DISTRITO ----------
+    districts = merge_sectores(listas)
+
+    # ---------- EPU: se integra al pipeline PRINCIPAL (ya no es solo del chart FEN) ----------
+    try:
+        aum_epu_main, nombre_epu_main, clase_epu_main = _detectar_epu(risk_path, sheet_val)
+        if aum_epu_main > 0 and EPU_COMPONENTES:
+            districts = _construir_epu_para_fen(districts, aum_epu_main)
+            emp_sector["EPU"] = SECTOR_OTROS
+            exp_comb["EPU"] = aum_epu_main
+            log(f"[EPU] Integrado al pipeline principal: AUM=S/ {aum_epu_main:,.0f}, "
+                f"sector='{SECTOR_OTROS}' (aparecerá en Excel y en todos los HTML).")
+    except Exception as _e_epu_main:
+        log(f"[EPU] No se pudo integrar al pipeline principal: {_e_epu_main}", "WARN")
+
+    # ---------- clase de activo (RF/RV) y AUM de cartera ----------
+    exp_clase, aum_cartera = load_exposicion_clase(risk_path, sheet_val)
+```
+
+---
+
+### BLOQUE 7 — Evitar que el chart FEN duplique el AUM del EPU (ya viene integrado desde BLOQUE 6)
+
+**Buscar:**
+```python
+        # ---- EXCEPCIÓN EPU: solo afecta esta copia de 'districts'/'exp_clase', ----
+        # ---- NUNCA al Excel, al dashboard de Activos ni al HTML principal. -------
+        sheet_val_epu = pick_sheet(risk_path, SHEET_VALORIZ_HINTS, "Valorización de Instrumentos")
+        aum_epu, nombre_epu, clase_epu = _detectar_epu(risk_path, sheet_val_epu)
+        districts_fen = _construir_epu_para_fen(districts, aum_epu) if aum_epu > 0 else districts
+        exp_clase_fen = dict(exp_clase)
+```
+
+**Reemplazar por:**
+```python
+        # ---- EPU: 'districts' que llega aquí YA trae el aporte del EPU (se integró
+        # en main(), antes de export_excel/dashboard de Activos) -> NO se vuelve a
+        # inyectar aquí para no duplicar el AUM. Solo se recalcula aum_epu/clase_epu
+        # para la tabla de clase de activo (RV/RF) de este chart.
+        sheet_val_epu = pick_sheet(risk_path, SHEET_VALORIZ_HINTS, "Valorización de Instrumentos")
+        aum_epu, nombre_epu, clase_epu = _detectar_epu(risk_path, sheet_val_epu)
+        districts_fen = districts
+        exp_clase_fen = dict(exp_clase)
+```
+
+---
+
+## Lo que queda pendiente de TU lado (no podía inventarlo con seguridad)
+
+- **Confirmar en BD_Mineria.xlsm** el texto exacto de TITULAR para Southern, Pan American Silver (Huarón) y Fortuna Mining (Bateas) — ajusta `EQUIV_MINERAS_MENSUAL` del Bloque 3 si no calza.
+- **Completar los UBIGEO** de Huarón/Bateas/Toquepala/Cuajone en `OVERRIDE_UNIDAD_UBIGEO` si "Producción metálica" no trae su geografía (no puse códigos de 6 dígitos a ciegas para no meter un error silencioso en un reporte que alimenta TCFD).
+- **1208 (MMG/Las Bambas), TFPM, WPM, CORAREI1, PARAUCO, ISA, CASAGRC1, ENTEL**: quedaron marcados como `None` (sin footprint) porque no tienes hoy una hoja de activos o producción para ellos — si quieres que entren, el patrón a seguir es el mismo: nueva entrada en `EMPRESAS_CANONICAS` (o una hoja nueva en `EMPRESAS_HOJA`) + su equivalencia en `EQUIV_EPU_TICKER`.
