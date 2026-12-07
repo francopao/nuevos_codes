@@ -1,0 +1,418 @@
+# -*- coding: utf-8 -*-
+"""
+Creditos_SBS.py
+===============
+Pipeline unificado: descarga los reportes mensuales B-2358 de la SBS,
+los lee de forma robusta, consolida la jerarquia Empresa/Departamento/
+Provincia/Distrito/Total_Creditos por periodo y actualiza una base
+historica consolidada (CSV + XLSX).
+
+CAUSA DEL ERROR ORIGINAL
+------------------------
+En la fase de descarga original, un archivo solo se guardaba si su
+contenido empezaba con b"PK" (firma ZIP, propia de .xlsx/.xlsm). Es
+decir: la SBS entrega estos reportes como XLSX reales aunque la URL
+y el nombre terminen en ".XLS". El script de procesamiento, en
+cambio, decidia el motor de lectura SOLO por la extension del
+nombre (".XLS" -> xlrd), y xlrd (>=2.0) ya no puede abrir archivos
+ZIP/XLSX, solo el formato binario OLE2 legado. Resultado: todo
+archivo descargado terminaba fallando con
+"RuntimeError: xlrd no pudo abrir ...".
+
+Fix: la deteccion de motor de lectura ahora se hace por firma de
+bytes (contenido real del archivo), nunca por la extension.
+"""
+
+from __future__ import annotations
+
+import sys
+import logging
+from pathlib import Path
+from datetime import datetime
+
+import requests
+import pandas as pd
+from openpyxl import load_workbook
+
+# ============================================================
+# INPUTS A MANIPULAR
+# ============================================================
+START_DATE = datetime(2026, 1, 1)     # mes/anio de inicio (dia siempre 1)
+END_DATE   = None                     # None -> usa el mes actual. Ej: datetime(2026, 5, 1)
+
+BASE_DIR = Path(
+    r"Z:\Mesa de Inversiones\Bottom-Up\2 Proceso de Inversión Renta Fija"
+    r"\Corporates - Emisiones\Crédito - BU\3. ESG\21. TCFD\Reporte TCFD"
+    r"\Reporte TCFD\Mapeo de Distribución de Distritos - Riesgos Fisicos\Python"
+)
+INPUTS_DIR  = BASE_DIR / "Inputs"      # aqui se descargan los .XLS mensuales
+OUTPUT_DIR  = BASE_DIR / "Output"      # aqui se escribe la base consolidada
+OUTPUT_BASENAME = "BD Creditos SBS Distritos"  # sin extension
+
+BASE_URL   = "https://intranet2.sbs.gob.pe/estadistica/financiera"
+VERIFY_SSL = True
+REZAGO_NORMAL_MESES = 4
+UMBRAL_ALERTA_MESES = 5
+
+FORZAR_REDESCARGA = False  # True = reemplaza los .XLS ya descargados en INPUTS_DIR
+
+# Indices de columna del reporte SBS (0-based): A=0 ... R=17
+COL_EMPRESA, COL_DPTO, COL_PROVINCIA, COL_DISTRITO, COL_TOTAL = 0, 1, 2, 3, 17
+DATA_START_IDX = 7            # fila 8 de Excel (0-based)
+HEADER_IDX = 5                 # fila 6 de Excel (0-based)
+TOTAL_GENERAL_TEXT = "total general"
+# ============================================================
+
+MONTH_ABBR = {1:"en",2:"fe",3:"ma",4:"ab",5:"my",6:"jn",7:"jl",8:"ag",9:"se",10:"oc",11:"no",12:"di"}
+MONTH_FOLDER = {1:"Enero",2:"Febrero",3:"Marzo",4:"Abril",5:"Mayo",6:"Junio",
+                7:"Julio",8:"Agosto",9:"Setiembre",10:"Octubre",11:"Noviembre",12:"Diciembre"}
+MONTH_FOLDER_ALT = {9: "Septiembre"}  # variante ortografica de respaldo
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+EQUIVALENCIAS_BANCOS = {
+    "BANCO DE CREDITO*": "BANCO DE CREDITO",
+    "MIBANCO*": "MIBANCO",
+    "BANCOM2": "BANCOM",
+    "ICBC PERU BANK S,A,": "ICBC PERU BANK S.A.",
+}
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)-8s | %(message)s",
+                     handlers=[logging.StreamHandler(sys.stdout)])
+log = logging.getLogger(__name__)
+
+
+def normalizar_banco(nombre: str) -> str:
+    return EQUIVALENCIAS_BANCOS.get(nombre, nombre)
+
+
+def month_range(start: datetime, end: datetime) -> list[tuple[int, int]]:
+    y, m = start.year, start.month
+    out = []
+    while (y, m) <= (end.year, end.month):
+        out.append((y, m))
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return out
+
+
+# ------------------------------------------------------------
+# 1. DESCARGA
+# ------------------------------------------------------------
+
+def download_month(year: int, month: int, session: requests.Session, dest_dir: Path):
+    """Descarga el reporte del mes. Devuelve (ok, path, detalle)."""
+    abbr = MONTH_ABBR[month]
+    filename = f"B-2358-{abbr}{year}.XLS"
+    path = dest_dir / filename
+
+    if path.exists() and not FORZAR_REDESCARGA:
+        return True, path, "ya existia en disco"
+
+    folders = [MONTH_FOLDER[month]]
+    if month in MONTH_FOLDER_ALT:
+        folders.append(MONTH_FOLDER_ALT[month])
+
+    last_err = None
+    for folder in folders:
+        url = f"{BASE_URL}/{year}/{folder}/{filename}"
+        try:
+            resp = session.get(url, headers=HEADERS, timeout=25, verify=VERIFY_SSL)
+        except requests.RequestException as e:
+            last_err = f"red: {e}"
+            continue
+
+        if resp.status_code != 200:
+            last_err = f"status={resp.status_code}"
+            continue
+
+        content = resp.content
+        if len(content) < 500:
+            last_err = "respuesta vacia/demasiado corta (posible pagina de error)"
+            continue
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+        return True, path, None
+
+    return False, None, last_err
+
+
+# ------------------------------------------------------------
+# 2. LECTURA ROBUSTA (por firma de bytes, no por extension)
+# ------------------------------------------------------------
+
+def _firma(path: Path) -> bytes:
+    with open(path, "rb") as f:
+        return f.read(8)
+
+
+def leer_archivo(path: Path) -> list[tuple]:
+    """
+    Detecta el formato real por los primeros bytes del archivo, sin
+    confiar en la extension (la SBS entrega .XLS que en realidad son
+    ZIP/XLSX, y en algunos casos HTML).
+    """
+    firma = _firma(path)
+
+    if firma[:2] == b"PK":                        # xlsx/xlsm real (zip)
+        return _leer_openpyxl(path)
+    if firma[:4] == b"\xd0\xcf\x11\xe0":           # xls binario legado (OLE2)
+        return _leer_xlrd(path)
+    if firma.strip().startswith(b"<") or b"<html" in firma.lower():
+        return _leer_html(path)
+
+    # Firma no reconocida: probar todos los motores antes de fallar
+    for fn in (_leer_openpyxl, _leer_xlrd, _leer_html):
+        try:
+            return fn(path)
+        except Exception:
+            continue
+    raise RuntimeError(f"No se pudo leer '{path.name}' con ningun motor (firma={firma!r}).")
+
+
+def _leer_openpyxl(path: Path) -> list[tuple]:
+    wb = load_workbook(str(path), read_only=True, data_only=True)
+    ws = wb.worksheets[0]
+    filas = [tuple(r) for r in ws.iter_rows(values_only=True)]
+    wb.close()
+    return filas
+
+
+def _leer_xlrd(path: Path) -> list[tuple]:
+    import xlrd
+    for fmt_info in (True, False):
+        try:
+            wb = xlrd.open_workbook(str(path), formatting_info=fmt_info)
+            hoja = wb.sheets()[0]
+            filas = []
+            for ri in range(hoja.nrows):
+                fila = []
+                for ci in range(hoja.ncols):
+                    cell = hoja.cell(ri, ci)
+                    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                        fila.append(None)
+                    elif cell.ctype == xlrd.XL_CELL_TEXT:
+                        v = cell.value.strip()
+                        fila.append(v if v else None)
+                    else:
+                        fila.append(cell.value)
+                filas.append(tuple(fila))
+            return filas
+        except Exception:
+            continue
+    raise RuntimeError(f"xlrd no pudo abrir: {path}")
+
+
+def _leer_html(path: Path) -> list[tuple]:
+    """Algunos reportes SBS llegan como tabla HTML disfrazada de .XLS."""
+    tablas = pd.read_html(str(path), header=None)
+    df = max(tablas, key=len)  # la tabla mas grande suele ser la de datos
+    return [tuple(r) for r in df.itertuples(index=False, name=None)]
+
+
+# ------------------------------------------------------------
+# 3. EXTRACCION DE JERARQUIA (regla de oro del reporte SBS)
+# ------------------------------------------------------------
+
+def detectar_columna_total(filas: list[tuple]) -> int:
+    if HEADER_IDX >= len(filas):
+        return COL_TOTAL
+    for idx, val in enumerate(filas[HEADER_IDX]):
+        if val is None:
+            continue
+        txt = str(val).upper()
+        if "TOTAL" in txt and "CR" in txt:
+            return idx
+    return COL_TOTAL
+
+
+def _str_limpio(v):
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s if s else None
+
+
+def _es_total_general(fila: tuple) -> bool:
+    a = _str_limpio(fila[0]) if fila else None
+    return a is not None and a.lower() == TOTAL_GENERAL_TEXT
+
+
+def construir_dataframe(filas: list[tuple], col_total: int, year: int, month: int) -> pd.DataFrame:
+    """
+    Forward-fill en las columnas jerarquicas (A,B,C,D) e incluye TODAS
+    las filas de datos (incluso con A=B=C=D=None, oficinas reales sin
+    geo en la fuente). Se descarta solo la fila 'Total general' y las
+    de metadatos previas a DATA_START_IDX.
+    """
+    n_min = max(COL_EMPRESA, COL_DPTO, COL_PROVINCIA, COL_DISTRITO, col_total) + 1
+    ultimo = {"Empresa": None, "Departamento": None, "Provincia": None, "Distrito": None}
+    registros = []
+
+    for fila_raw in filas[DATA_START_IDX:]:
+        fila = list(fila_raw) + [None] * max(0, n_min - len(fila_raw))
+        if _es_total_general(fila_raw):
+            continue
+
+        if (v := _str_limpio(fila[COL_EMPRESA])):
+            ultimo["Empresa"] = normalizar_banco(v)
+        if (v := _str_limpio(fila[COL_DPTO])):
+            ultimo["Departamento"] = v
+        if (v := _str_limpio(fila[COL_PROVINCIA])):
+            ultimo["Provincia"] = v
+        if (v := _str_limpio(fila[COL_DISTRITO])):
+            ultimo["Distrito"] = v
+
+        raw_total = fila[col_total]
+        if raw_total is None:
+            continue
+        try:
+            total = float(raw_total)
+        except (ValueError, TypeError):
+            continue
+
+        registros.append({
+            "Periodo": f"{year}{month:02d}",
+            "Empresa": ultimo["Empresa"],
+            "Departamento": ultimo["Departamento"],
+            "Provincia": ultimo["Provincia"],
+            "Distrito": ultimo["Distrito"],
+            "Total_Creditos": total,
+        })
+
+    return pd.DataFrame(registros)
+
+
+def _extraer_total_general(filas: list[tuple], col_total: int):
+    for fila in reversed(filas):
+        if _es_total_general(fila):
+            try:
+                return float(fila[col_total])
+            except (TypeError, ValueError, IndexError):
+                return None
+    return None
+
+
+def procesar_archivo(path: Path, year: int, month: int):
+    try:
+        filas = leer_archivo(path)
+    except Exception as e:
+        log.error("No se pudo leer %s: %s", path.name, e)
+        return None
+
+    col_total = detectar_columna_total(filas)
+    df = construir_dataframe(filas, col_total, year, month)
+    if df.empty:
+        log.warning("%s: no se extrajeron filas de datos.", path.name)
+        return None
+
+    calculado = df["Total_Creditos"].sum()
+    archivo = _extraer_total_general(filas, col_total)
+    if archivo is not None:
+        diff = abs(calculado - archivo)
+        estado = "OK" if diff < 1.0 else f"DIFERENCIA {diff:,.4f}"
+        log.info(f"{path.name}: calculado={calculado:,.2f} | archivo={archivo:,.2f} | {estado}")
+    else:
+        log.info(f"{path.name}: total calculado={calculado:,.2f} (sin 'Total general' de referencia)")
+
+    return df
+
+
+# ------------------------------------------------------------
+# 4. CONSOLIDACION HISTORICA
+# ------------------------------------------------------------
+
+def cargar_historico(output_xlsx: Path) -> pd.DataFrame:
+    cols = ["Periodo", "Empresa", "Departamento", "Provincia", "Distrito", "Total_Creditos"]
+    if output_xlsx.exists():
+        try:
+            df = pd.read_excel(output_xlsx, dtype={"Periodo": str})
+            return df[cols] if set(cols).issubset(df.columns) else pd.DataFrame(columns=cols)
+        except Exception as e:
+            log.warning("No se pudo leer la base historica existente (%s); se reconstruye.", e)
+    return pd.DataFrame(columns=cols)
+
+
+def actualizar_historico(historico: pd.DataFrame, nuevos_por_periodo: dict) -> pd.DataFrame:
+    if not nuevos_por_periodo:
+        return historico
+    periodos_nuevos = list(nuevos_por_periodo.keys())
+    historico = historico[~historico["Periodo"].isin(periodos_nuevos)]
+    partes = [historico] + list(nuevos_por_periodo.values())
+    out = pd.concat(partes, ignore_index=True)
+    return out.sort_values(["Periodo", "Empresa", "Departamento", "Provincia", "Distrito"]).reset_index(drop=True)
+
+
+def exportar(df: pd.DataFrame, output_dir: Path, basename: str):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ruta_csv = output_dir / f"{basename}.csv"
+    ruta_xlsx = output_dir / f"{basename}.xlsx"
+    df.to_csv(ruta_csv, index=False, encoding="utf-8-sig")
+    with pd.ExcelWriter(ruta_xlsx, engine="openpyxl") as w:
+        df.to_excel(w, index=False, sheet_name="Consolidado")
+    log.info("Exportado -> %s", ruta_xlsx)
+    log.info("Exportado -> %s", ruta_csv)
+
+
+# ------------------------------------------------------------
+# 5. PIPELINE PRINCIPAL
+# ------------------------------------------------------------
+
+def main():
+    today = datetime.today()
+    end_date = END_DATE if END_DATE is not None else datetime(today.year, today.month, 1)
+    periodos = month_range(START_DATE, end_date)
+
+    session = requests.Session()
+    descargas = {}
+    for (y, m) in periodos:
+        ok, path, detalle = download_month(y, m, session, INPUTS_DIR)
+        descargas[(y, m)] = (ok, path)
+        estado = detalle if detalle else "OK"
+        print(f"{MONTH_FOLDER[m]} {y}: {'disponible' if ok else 'NO DISPONIBLE'} ({estado})")
+
+    # Alerta de rezago del regulador (solo si el rango llega al mes actual)
+    if (end_date.year, end_date.month) >= (today.year, today.month):
+        exitosos = [ym for ym, (ok, _) in descargas.items() if ok]
+        if exitosos:
+            latest = max(exitosos)
+            gap = (today.year - latest[0]) * 12 + (today.month - latest[1])
+        else:
+            latest, gap = None, 999
+        if gap >= UMBRAL_ALERTA_MESES:
+            print("\n" + "!" * 60)
+            if latest:
+                print(f"ALERTA: ultimo archivo disponible = {MONTH_FOLDER[latest[1]]} {latest[0]} "
+                      f"({gap} meses de rezago respecto a hoy).")
+            else:
+                print("ALERTA: no se encontro ningun archivo valido en el rango solicitado.")
+            print(f"El rezago normal de la SBS es de {REZAGO_NORMAL_MESES} meses. Revisar si hay un problema con el regulador.")
+            print("!" * 60)
+
+    # Procesamiento de cada archivo disponible + consolidacion
+    nuevos_por_periodo = {}
+    for (y, m), (ok, path) in sorted(descargas.items()):
+        if not ok or path is None:
+            continue
+        df = procesar_archivo(path, y, m)
+        if df is not None:
+            nuevos_por_periodo[f"{y}{m:02d}"] = df
+
+    output_xlsx = OUTPUT_DIR / f"{OUTPUT_BASENAME}.xlsx"
+    historico = cargar_historico(output_xlsx)
+    historico = actualizar_historico(historico, nuevos_por_periodo)
+    exportar(historico, OUTPUT_DIR, OUTPUT_BASENAME)
+
+    print("\n" + "=" * 60)
+    if not historico.empty:
+        print(f"Consolidado: {len(historico):,} filas | {historico['Periodo'].nunique()} periodo(s) | "
+              f"{historico['Empresa'].nunique()} empresa(s) unicas")
+    else:
+        print("Consolidado vacio: no se pudo extraer data de ningun archivo.")
+
+
+if __name__ == "__main__":
+    main()
