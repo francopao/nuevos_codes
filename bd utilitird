@@ -1,0 +1,470 @@
+# -*- coding: utf-8 -*-
+"""
+Extractor de reportes mensuales de Osinergmin (Mercado Libre de Electricidad)
+para la Mesa de Inversiones.
+
+Recorre todos los archivos con patron MMAAAA.xlsx (ej. 082026.xlsx) dentro de
+la carpeta configurada abajo y arma, para cada bloque de informacion, una
+tabla consolidada con todos los meses juntos.
+
+Bloques que extrae:
+  1. Precio en barra Lima                         -> hoja CalculoBarraLima
+  2. Ventas de energia por empresa / tipo / actividad -> hoja Ventas_Energia
+  3. Usuarios libres y puntos de suministro        -> hoja Suministros_Empresa
+  4. Contratos por anos al vencimiento             -> hoja Contratos
+  5. Grandes usuarios (detalle y resumen por rango) -> hoja Grandes_Usuarios
+
+El script no asume filas ni columnas fijas: busca los titulos y encabezados
+de cada tabla dentro de la hoja y lee todo en relacion a donde los encuentra.
+Asi, si Osinergmin corre una columna o agrega/quita una fila en algun mes,
+el script sigue funcionando en vez de quedar obsoleto.
+"""
+
+import re
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Configuracion
+# ---------------------------------------------------------------------------
+
+CARPETA_ORIGEN = Path(
+    r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable"
+    r"\Proyecto Inputs Macro\Complementos BD\Utilities"
+)
+CARPETA_SALIDA = CARPETA_ORIGEN / "Salidas_Python"
+ARCHIVO_SALIDA = CARPETA_SALIDA / "osinergmin_consolidado.xlsx"
+
+# nombre de archivo tipo 082026.xlsx -> mes 08, año 2026
+PATRON_NOMBRE = re.compile(r"^(0[1-9]|1[0-2])(\d{4})\.xlsx$", re.IGNORECASE)
+
+HOJA_BARRA = "CalculoBarraLima"
+HOJA_VENTAS = "Ventas_Energia"
+HOJA_USUARIOS_LIBRES = "Suministros_Empresa"
+HOJA_CONTRATOS = "Contratos"
+HOJA_GRANDES_USUARIOS = "Grandes_Usuarios"
+
+
+# ---------------------------------------------------------------------------
+# Utilidades de lectura, para no depender de filas/columnas fijas
+# ---------------------------------------------------------------------------
+
+def normaliza(texto):
+    """Deja un texto listo para comparar: sin espacios de mas y en minusculas."""
+    if texto is None:
+        return ""
+    return re.sub(r"\s+", " ", str(texto)).strip().lower()
+
+
+def hoja_a_matriz(wb, nombre_hoja):
+    """Carga una hoja completa como lista de listas, para poder buscar textos
+    libremente en vez de pelear con offsets de celdas fijos."""
+    if nombre_hoja not in wb.sheetnames:
+        return None
+    return [list(fila) for fila in wb[nombre_hoja].iter_rows(values_only=True)]
+
+
+def valor(matriz, fila, col):
+    if col is None or fila < 0 or fila >= len(matriz):
+        return None
+    if col < 0 or col >= len(matriz[fila]):
+        return None
+    return matriz[fila][col]
+
+
+def buscar_celda(matriz, texto, desde_fila=0):
+    """Primera celda cuyo contenido normalizado coincide EXACTO con el texto
+    buscado. Devuelve (fila, columna) o None."""
+    objetivo = normaliza(texto)
+    for i in range(desde_fila, len(matriz)):
+        for j, celda in enumerate(matriz[i]):
+            if normaliza(celda) == objetivo:
+                return i, j
+    return None
+
+
+def buscar_celda_contiene(matriz, texto, desde_fila=0):
+    """Igual que buscar_celda pero con coincidencia parcial (substring)."""
+    objetivo = normaliza(texto)
+    for i in range(desde_fila, len(matriz)):
+        for j, celda in enumerate(matriz[i]):
+            if objetivo in normaliza(celda):
+                return i, j
+    return None
+
+
+def mapa_encabezados(matriz, fila):
+    """A partir de una fila de encabezados arma un diccionario
+    texto_normalizado -> columna, para leer cada tabla por el nombre de la
+    columna en vez de por un numero fijo."""
+    return {normaliza(c): j for j, c in enumerate(matriz[fila]) if normaliza(c)}
+
+
+# ---------------------------------------------------------------------------
+# Extractores, uno por bloque de informacion
+# ---------------------------------------------------------------------------
+
+def extraer_precio_barra(wb, info_archivo):
+    """Tarifa en barra de Lima (PPM, PEMP, PEMF) del mes promedio reportado,
+    mas el precio medio efectivo de la facturacion a precio regulado."""
+    matriz = hoja_a_matriz(wb, HOJA_BARRA)
+    if matriz is None:
+        return None
+
+    fila_out = dict(info_archivo)
+
+    pos_vigencia = buscar_celda(matriz, "Vigencia")
+    if pos_vigencia:
+        fila_enc, _ = pos_vigencia
+        cols = mapa_encabezados(matriz, fila_enc)
+        col_barra = cols.get("barra")
+        col_ppm = cols.get("ppm")
+        col_pemp = cols.get("pemp")
+        col_pemf = cols.get("pemf")
+
+        for i in range(fila_enc + 1, len(matriz)):
+            texto_fila = " ".join(normaliza(c) for c in matriz[i])
+            if "promedio de" in texto_fila:
+                etiqueta = next(
+                    (c for c in matriz[i] if isinstance(c, str) and "promedio de" in normaliza(c)),
+                    None,
+                )
+                fila_out["periodo_reportado"] = etiqueta
+                fila_out["barra"] = valor(matriz, i, col_barra)
+                fila_out["ppm_s_kw_mes"] = valor(matriz, i, col_ppm)
+                fila_out["pemp_ctm_s_kwh"] = valor(matriz, i, col_pemp)
+                fila_out["pemf_ctm_s_kwh"] = valor(matriz, i, col_pemf)
+                break
+
+    pos_enc_sup = buscar_celda_contiene(matriz, "energía facturada hp")
+    pos_fact_reg = buscar_celda_contiene(matriz, "facturación con precio regulado")
+    if pos_enc_sup and pos_fact_reg:
+        cols_sup = mapa_encabezados(matriz, pos_enc_sup[0])
+        col_precio_medio = cols_sup.get("precio medio (ctm.s/./kwh)")
+        fila_out["precio_medio_regulado_ctm_s_kwh"] = valor(matriz, pos_fact_reg[0], col_precio_medio)
+
+    # si no se encontro nada util, no vale la pena devolver una fila vacia
+    if len(fila_out) == len(info_archivo):
+        return None
+    return fila_out
+
+
+def _tabla_bajo_titulo(matriz, texto_titulo, columnas_salida, info_archivo):
+    """Busca un titulo de tabla, toma el encabezado que viene inmediatamente
+    debajo y lee filas hasta encontrar una fila 'Total...' (inclusive) o una
+    fila completamente vacia. Pensado para las tres tablas de Ventas_Energia."""
+    pos_titulo = buscar_celda_contiene(matriz, texto_titulo)
+    if not pos_titulo:
+        return []
+    fila_titulo, _ = pos_titulo
+
+    fila_enc = None
+    for i in range(fila_titulo + 1, min(fila_titulo + 6, len(matriz))):
+        if any(c is not None for c in matriz[i]):
+            fila_enc = i
+            break
+    if fila_enc is None:
+        return []
+
+    col_inicio = next(j for j, c in enumerate(matriz[fila_enc]) if c is not None)
+    n_cols = len(columnas_salida)
+
+    filas = []
+    for i in range(fila_enc + 1, len(matriz)):
+        bloque = matriz[i][col_inicio:col_inicio + n_cols]
+        if all(c is None for c in bloque):
+            break
+        fila = dict(info_archivo)
+        fila.update(zip(columnas_salida, bloque))
+        filas.append(fila)
+        if normaliza(bloque[0]).startswith("total"):
+            break
+    return filas
+
+
+def extraer_ventas_energia(wb, info_archivo):
+    """Devuelve tres listas: ventas por empresa, por tipo de empresa y por
+    actividad economica."""
+    matriz = hoja_a_matriz(wb, HOJA_VENTAS)
+    if matriz is None:
+        return [], [], []
+
+    por_empresa = _tabla_bajo_titulo(
+        matriz, "ventas de energía por empresa suministradora",
+        ["empresa", "energia_gwh", "porcentaje"], info_archivo,
+    )
+    por_tipo = _tabla_bajo_titulo(
+        matriz, "ventas de energía por tipo de empresa",
+        ["tipo_empresa", "energia_gwh", "porcentaje"], info_archivo,
+    )
+    por_actividad = _tabla_bajo_titulo(
+        matriz, "ventas de energía por actividad económica",
+        ["actividad_economica", "energia_gwh", "porcentaje"], info_archivo,
+    )
+    return por_empresa, por_tipo, por_actividad
+
+
+def extraer_usuarios_libres(wb, info_archivo):
+    """Usuarios libres y puntos de suministro por empresa, separados por
+    generadoras y distribuidoras."""
+    matriz = hoja_a_matriz(wb, HOJA_USUARIOS_LIBRES)
+    if matriz is None:
+        return []
+
+    pos = buscar_celda(matriz, "Tipo")
+    if not pos:
+        return []
+    fila_enc, col_tipo = pos
+    col_empresa = col_tipo + 1
+    col_usuarios = col_tipo + 2
+    col_puntos = col_tipo + 3
+
+    # en la misma fila del encabezado, en la columna de usuarios, Osinergmin
+    # pone la fecha del mes al que corresponde el dato
+    periodo_dato = valor(matriz, fila_enc, col_usuarios)
+
+    filas = []
+    tipo_actual = None
+    for i in range(fila_enc + 2, len(matriz)):  # +2 salta la fila de subtitulos
+        tipo = valor(matriz, i, col_tipo)
+        empresa = valor(matriz, i, col_empresa)
+        usuarios = valor(matriz, i, col_usuarios)
+        puntos = valor(matriz, i, col_puntos)
+
+        if tipo is None and empresa is None and usuarios is None and puntos is None:
+            continue
+
+        if tipo:
+            tipo_actual = tipo
+
+        es_total_general = isinstance(tipo, str) and normaliza(tipo) == "total general"
+
+        fila = dict(info_archivo)
+        fila.update({
+            "periodo_dato": periodo_dato,
+            "tipo_empresa": tipo_actual,
+            "empresa": empresa,
+            "usuarios_libres": usuarios,
+            "puntos_suministro": puntos,
+            "es_subtotal": empresa is None,
+        })
+        filas.append(fila)
+
+        if es_total_general:
+            break
+    return filas
+
+
+def extraer_contratos(wb, info_archivo):
+    """Puntos de suministro con contrato vigente, agrupados por años al
+    vencimiento, con el desagregado entre generadores y distribuidores."""
+    matriz = hoja_a_matriz(wb, HOJA_CONTRATOS)
+    if matriz is None:
+        return []
+
+    pos = buscar_celda_contiene(matriz, "vencimiento de contratos")
+    if not pos:
+        return []
+    fila_enc, col_rango = pos
+    cols = mapa_encabezados(matriz, fila_enc)
+
+    col_puntos = cols.get("puntos de suministro con contratos")
+    col_pct_gen = cols.get("contratos con generadores")
+    col_pct_dist = cols.get("contratos con distribuidores")
+    col_g = cols.get("g")
+    col_d = cols.get("d")
+    col_total = cols.get("total")
+
+    filas = []
+    for i in range(fila_enc + 1, len(matriz)):
+        rango = valor(matriz, i, col_rango)
+        if rango is None:
+            continue
+        fila = dict(info_archivo)
+        fila.update({
+            "rango_vencimiento": rango,
+            "puntos_suministro_con_contrato": valor(matriz, i, col_puntos),
+            "pct_contratos_generador": valor(matriz, i, col_pct_gen),
+            "pct_contratos_distribuidor": valor(matriz, i, col_pct_dist),
+            "contratos_generador": valor(matriz, i, col_g),
+            "contratos_distribuidor": valor(matriz, i, col_d),
+            "contratos_total": valor(matriz, i, col_total),
+        })
+        filas.append(fila)
+        if normaliza(rango) == "total":
+            break
+    return filas
+
+
+def extraer_grandes_usuarios(wb, info_archivo):
+    """Devuelve dos listas: el detalle cliente/suministrador/MW, y el
+    resumen por rango de potencia contratada."""
+    matriz = hoja_a_matriz(wb, HOJA_GRANDES_USUARIOS)
+    if matriz is None:
+        return [], []
+
+    detalle = []
+    pos = buscar_celda(matriz, "Cliente")
+    if pos:
+        fila_enc, col_cliente = pos
+        col_actividad = col_cliente + 1
+        col_suministrador = col_cliente + 2
+        col_mw = col_cliente + 3
+        col_total_mw = col_cliente + 4
+
+        cliente_actual = None
+        actividad_actual = None
+        for i in range(fila_enc + 1, len(matriz)):
+            suministrador = valor(matriz, i, col_suministrador)
+            if suministrador is None:
+                continue
+            if normaliza(suministrador) == "total":
+                break
+
+            cliente = valor(matriz, i, col_cliente) or cliente_actual
+            actividad = valor(matriz, i, col_actividad) or actividad_actual
+            cliente_actual, actividad_actual = cliente, actividad
+
+            fila = dict(info_archivo)
+            fila.update({
+                "cliente": cliente,
+                "actividad_economica": actividad,
+                "suministrador": suministrador,
+                "mw": valor(matriz, i, col_mw),
+                "total_mw_cliente": valor(matriz, i, col_total_mw),
+            })
+            detalle.append(fila)
+
+    resumen = []
+    pos = buscar_celda_contiene(matriz, "rango de potencia contratada")
+    if pos:
+        fila_enc, col_rango = pos
+        cols = mapa_encabezados(matriz, fila_enc)
+        col_n_clientes = next((c for k, c in cols.items() if k.startswith("n°")), None)
+        col_potencia = cols.get("potencia contratada (mw)")
+
+        for i in range(fila_enc + 1, len(matriz)):
+            rango = valor(matriz, i, col_rango)
+            if rango is None:
+                break
+            fila = dict(info_archivo)
+            fila.update({
+                "rango_potencia_contratada": rango,
+                "n_clientes": valor(matriz, i, col_n_clientes),
+                "potencia_contratada_mw": valor(matriz, i, col_potencia),
+            })
+            resumen.append(fila)
+
+    return detalle, resumen
+
+
+# ---------------------------------------------------------------------------
+# Orquestacion: recorrer la carpeta, procesar cada archivo y consolidar
+# ---------------------------------------------------------------------------
+
+def info_desde_nombre(nombre_archivo):
+    coincidencia = PATRON_NOMBRE.match(nombre_archivo)
+    if not coincidencia:
+        raise ValueError(f"'{nombre_archivo}' no respeta el patron MMAAAA.xlsx")
+    mes, anio = coincidencia.groups()
+    return {
+        "archivo": nombre_archivo,
+        "periodo_publicacion": f"{anio}-{mes}",
+    }
+
+
+def procesar_archivo(ruta_archivo, acumulador, incidencias):
+    info = info_desde_nombre(ruta_archivo.name)
+    wb = openpyxl.load_workbook(ruta_archivo, data_only=True, read_only=True)
+
+    try:
+        fila_barra = extraer_precio_barra(wb, info)
+        if fila_barra:
+            acumulador["precio_barra"].append(fila_barra)
+        else:
+            incidencias.append(f"{ruta_archivo.name}: no se encontro la tarifa en barra")
+
+        por_empresa, por_tipo, por_actividad = extraer_ventas_energia(wb, info)
+        acumulador["ventas_por_empresa"].extend(por_empresa)
+        acumulador["ventas_por_tipo"].extend(por_tipo)
+        acumulador["ventas_por_actividad"].extend(por_actividad)
+        if not (por_empresa and por_tipo and por_actividad):
+            incidencias.append(f"{ruta_archivo.name}: faltaron tablas en Ventas_Energia")
+
+        usuarios_libres = extraer_usuarios_libres(wb, info)
+        acumulador["usuarios_libres"].extend(usuarios_libres)
+        if not usuarios_libres:
+            incidencias.append(f"{ruta_archivo.name}: no se encontro la tabla de usuarios libres")
+
+        contratos = extraer_contratos(wb, info)
+        acumulador["contratos"].extend(contratos)
+        if not contratos:
+            incidencias.append(f"{ruta_archivo.name}: no se encontro la tabla de contratos")
+
+        detalle_gu, resumen_gu = extraer_grandes_usuarios(wb, info)
+        acumulador["grandes_usuarios_detalle"].extend(detalle_gu)
+        acumulador["grandes_usuarios_resumen"].extend(resumen_gu)
+        if not (detalle_gu and resumen_gu):
+            incidencias.append(f"{ruta_archivo.name}: faltaron tablas en Grandes_Usuarios")
+
+    finally:
+        wb.close()
+
+
+def main():
+    if not CARPETA_ORIGEN.exists():
+        print(f"No se pudo acceder a la carpeta: {CARPETA_ORIGEN}")
+        return
+
+    archivos = sorted(
+        p for p in CARPETA_ORIGEN.iterdir()
+        if p.is_file() and PATRON_NOMBRE.match(p.name)
+    )
+    if not archivos:
+        print("No se encontraron archivos con el patron MMAAAA.xlsx en la carpeta.")
+        return
+
+    acumulador = {
+        "precio_barra": [],
+        "ventas_por_empresa": [],
+        "ventas_por_tipo": [],
+        "ventas_por_actividad": [],
+        "usuarios_libres": [],
+        "contratos": [],
+        "grandes_usuarios_detalle": [],
+        "grandes_usuarios_resumen": [],
+    }
+    incidencias = []
+
+    for ruta in archivos:
+        print(f"Procesando {ruta.name}...")
+        try:
+            procesar_archivo(ruta, acumulador, incidencias)
+        except Exception as error:
+            incidencias.append(f"{ruta.name}: error inesperado -> {error}")
+
+    CARPETA_SALIDA.mkdir(parents=True, exist_ok=True)
+    with pd.ExcelWriter(ARCHIVO_SALIDA, engine="openpyxl") as writer:
+        for nombre_hoja, filas in acumulador.items():
+            df = pd.DataFrame(filas)
+            if not df.empty and "periodo_publicacion" in df.columns:
+                df = df.sort_values("periodo_publicacion")
+            df.to_excel(writer, sheet_name=nombre_hoja[:31], index=False)
+
+    print(f"\nArchivo consolidado guardado en: {ARCHIVO_SALIDA}")
+    for nombre_hoja, filas in acumulador.items():
+        print(f"  {nombre_hoja}: {len(filas)} filas")
+
+    print()
+    if incidencias:
+        print(f"Incidencias encontradas ({len(incidencias)}):")
+        for incidencia in incidencias:
+            print(f"  - {incidencia}")
+    else:
+        print("Ejecución completada sin incidencias.")
+
+
+if __name__ == "__main__":
+    main()
