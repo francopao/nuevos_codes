@@ -1,0 +1,402 @@
+#%%
+# Parameters
+inicio = "092026"
+final = "112026"
+
+#%%
+
+import pandas as pd
+import numpy as np
+import re
+import datetime
+import os
+import difflib
+import unicodedata
+
+a1, a2, m1, m2 = inicio[2::], final[2::], inicio[0:2], final[0:2]
+rango_anios = range(int(a1), int(a2) + 1)
+meses = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Setiembre', 'Octubre', 'Noviembre',
+         'Diciembre']
+meses_ = ['en', 'fe', 'ma', 'ab', 'my', 'jn', 'jl', 'ag', 'se', 'oc', 'no', 'di']
+meses_n = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12']
+meses_m = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'setiembre', 'octubre',
+           'noviembre', 'diciembre']
+### Generador de backups
+
+import os
+import shutil
+
+source_file = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Utilities\Históricos\11. Caudales y Volumen.xlsx"
+destination_dir = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Utilities\Históricos\Backup"
+
+
+def copy_file_to_directory(source, des):
+    if not os.path.exists(source):
+        print(f"[ERROR BACKUP] No existe el archivo fuente: {source}")
+        return
+    if not os.path.exists(des):
+        os.makedirs(des)
+    file_name = os.path.basename(source)
+    dest_file = os.path.join(des, file_name)
+    try:
+        shutil.copyfile(source, dest_file)
+        print(f"Archivo copiado exitosamente.")
+    except Exception as e:
+        print(f"Error al copiar el archivo: {str(e)}")
+
+
+copy_file_to_directory(source_file, destination_dir)
+array_rutas = []
+for i in rango_anios:
+    if (rango_anios[-1] == i):
+        if (len(rango_anios) == 1):
+            for j in range(int(m1), int(m2) + 1):
+                if (len(str(j)) == 1):
+                    j = '0' + str(j)
+                ruta = str(j) + str(i)
+                array_rutas.append(ruta)
+        else:
+            for j in range(1, int(m2) + 1):
+                if (len(str(j)) == 1):
+                    j = '0' + str(j)
+                ruta = str(j) + str(i)
+                array_rutas.append(ruta)
+
+    elif (i != rango_anios[0]):
+        for j in range(1, 13):
+            if (len(str(j)) == 1):
+                j = '0' + str(j)
+            ruta = str(j) + str(i)
+            array_rutas.append(ruta)
+
+    else:
+        if (len(rango_anios) == 1):
+            for j in range(int(m1), int(m2) + 1):
+                if (len(str(j)) == 1):
+                    j = '0' + str(j)
+                ruta = str(j) + str(i)
+                array_rutas.append(ruta)
+        else:
+            for j in range(int(m1), 13):
+                if (len(str(j)) == 1):
+                    j = '0' + str(j)
+                ruta = str(j) + str(i)
+                array_rutas.append(ruta)
+import warnings
+
+warnings.filterwarnings("ignore")
+# --- Diccionario "cauvol": la memoria del script ---
+# Guarda cada caudal y volumen que se va identificando. Se puede abrir y editar a mano:
+#   Nombre  -> como sale la columna en el output
+#   Incluir -> SI / NO
+#   Encabezados -> textos con los que apareció en los inputs (separados por "|")
+RUTA_DICCIONARIO = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Utilities\Históricos\diccionario cauvol.xlsx"
+COLUMNAS_DICCIONARIO = ['Tipo', 'Nombre', 'Incluir', 'Encabezados', 'Detectado en']
+SIMILITUD_MINIMA = 0.85
+
+# Lista base: solo sirve para crear el diccionario la primera vez y fijar el orden de las columnas
+rivers_caudal = ['Caudal Natural del Río Pativilca', 'Caudal Natural del Río Santa',
+                 'Caudal Natural del Río Chancay (Lambayeque)', 'Caudal Natural del Río Rímac',
+                 'Caudal Natural del Río Mantaro', 'Caudal Natural del Río Tulumayo',
+                 'Caudal Natural del Río Tarma', 'Caudal Turbinado C.H. Charcani V',
+                 'Caudal Natural del Río Vilcanota', 'Caudal Natural del Río San Gabán',
+                 'Caudal Natural del Río Huallaga', 'Caudal Natural del Río Cañete',
+                 'Caudal Natural del Río Paucartambo', 'Caudal Natural del Río Locumba']
+
+rivers_volumen = ['Volumen Útil del Embalse Junín', 'Volumen Útil del Río Pativilca', 'Volumen Útil del Río Santa',
+                  'Volumen Útil del Río Rímac', 'Volumen Útil del Río Vilcanota', 'Volumen Útil del Río San Gabán',
+                  'Volumen Útil del Río Cañete', 'Volumen Útil del Río Paucartambo', 'Volumen Útil del Río Locumba',
+                  'Volumen Útil del Embalse Chaglla', 'Volumen Útil del Río Chili',
+                  'Volumen Útil de las Subcuencas del Río Mantaro']
+
+
+def normalizar(texto):
+    """Minúsculas, sin tildes ni signos, para comparar sin depender de cómo lo escribieron."""
+    texto = unicodedata.normalize('NFKD', str(texto))
+    texto = ''.join(c for c in texto if not unicodedata.combining(c))
+    return ' '.join(re.sub(r'[^a-z0-9]+', ' ', texto.lower()).split())
+
+
+def a_anio(valor):
+    """Devuelve '2025' tanto si la celda trae 2025, 2025.0 o '2025'. Si no es un año, None."""
+    texto = str(valor).strip()
+    if texto.endswith('.0'):
+        texto = texto[:-2]
+    return texto if re.fullmatch(r'20\d{2}', texto) else None
+
+
+def descomponer(nombre):
+    """Saca las partes que identifican a un objeto: tipo, clase, embalse y río."""
+    texto = normalizar(nombre)
+    tipo = 'Caudal' if texto.startswith('caudal') else 'Volumen'
+
+    clase = ''
+    if tipo == 'Caudal':
+        clase = next((c for c in ['descargado', 'turbinado'] if c in texto), 'natural')
+
+    embalse = re.search(r'\bembalse (.+?)(?= cuenca| sub ?cuenca|$)', texto)
+    rio = re.search(r'\brio (.+)$', texto)
+    embalse = embalse.group(1) if embalse else None
+    rio = rio.group(1) if rio else None
+
+    # Caudales sin río (p.ej. "Caudal Turbinado C.H. Charcani V")
+    if tipo == 'Caudal' and rio is None:
+        rio = re.sub(r'^caudal( natural| turbinado| descargado)?( del| de)? ', '', texto)
+
+    return tipo, clase, embalse, rio
+
+
+def se_parecen(a, b):
+    if a is None or b is None:
+        return False
+    if a == b:
+        return True
+    # Con números o romanos (Charcani V / Charcani VI) solo vale la coincidencia exacta
+    if any(re.fullmatch(r'\d+|[ivx]+', t) for t in a.split() + b.split()):
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= SIMILITUD_MINIMA
+
+
+def cargar_diccionario():
+    if os.path.isfile(RUTA_DICCIONARIO):
+        dicc = pd.read_excel(RUTA_DICCIONARIO, dtype=str).fillna('')
+        return dicc[COLUMNAS_DICCIONARIO].to_dict('records')
+
+    return [{'Tipo': descomponer(n)[0], 'Nombre': n, 'Incluir': 'SI', 'Encabezados': '', 'Detectado en': 'Base'}
+            for n in rivers_caudal + rivers_volumen]
+
+
+def guardar_diccionario(dicc):
+    try:
+        pd.DataFrame(dicc, columns=COLUMNAS_DICCIONARIO).to_excel(RUTA_DICCIONARIO, index=False)
+    except Exception as e:
+        print(f"[WARN] No se pudo guardar el diccionario (¿está abierto en Excel?): {e}")
+
+
+def buscar_bloques(df):
+    """Recorre toda la hoja y ubica cada bloque: un nombre que empieza con 'Caudal' o
+    'Volumen Útil' y que tiene años justo debajo, sin importar en qué fila o columna esté."""
+    bloques = []
+    for r in range(df.shape[0]):
+        for c in range(df.shape[1]):
+            celda = df.iat[r, c]
+            if not isinstance(celda, str) or not normalizar(celda).startswith(('caudal', 'volumen util')):
+                continue
+
+            for fila_anios in (r + 1, r + 2):
+                if fila_anios >= df.shape[0]:
+                    break
+
+                columnas = {}
+                col = c + 1
+                while col < df.shape[1] and a_anio(df.iat[fila_anios, col]):
+                    columnas[a_anio(df.iat[fila_anios, col])] = col
+                    col += 1
+
+                if columnas:
+                    bloques.append({'encabezado': ' '.join(celda.split()), 'fila_anios': fila_anios,
+                                    'col_semana': c, 'anios': columnas})
+                    break
+    return bloques
+
+
+def leer_bloques(archivo, palabra_hoja):
+    """Entre las hojas cuyo nombre contiene la palabra (p.ej. '10. Volúmenes' y '11. Volúmenes'),
+    elige la que tiene la serie semanal. Así no depende del número de la hoja."""
+    mejor_df, mejores_bloques = None, []
+    with pd.ExcelFile(archivo) as libro:
+        for hoja in libro.sheet_names:
+            if palabra_hoja not in normalizar(hoja):
+                continue
+            df = libro.parse(hoja, header=None)
+            bloques = buscar_bloques(df)
+            if len(bloques) > len(mejores_bloques):
+                mejor_df, mejores_bloques = df, bloques
+    return mejor_df, mejores_bloques
+
+
+def nombre_nuevo(encabezado, ocupados):
+    """Arma el nombre de columna de un objeto que el diccionario todavía no conoce."""
+    if normalizar(encabezado).startswith('caudal'):
+        return encabezado
+
+    rio = re.search(r'\br[ií]o\s+(.+)$', encabezado, re.IGNORECASE)
+    embalse = re.search(r'\bembalse\s+(.+?)(?=\s*-|\s+cuenca|$)', encabezado, re.IGNORECASE)
+
+    if rio:
+        prefijo = 'de las Subcuencas del' if re.search(r'sub\s?cuenca', normalizar(encabezado)) else 'del'
+        nombre = f"Volumen Útil {prefijo} Río {rio.group(1).strip()}"
+        if nombre not in ocupados:
+            return nombre
+    if embalse:
+        return f"Volumen Útil del Embalse {embalse.group(1).strip()}"
+    return encabezado
+
+
+def identificar_bloques(bloques, dicc, periodo):
+    """Cruza los bloques de la hoja con el diccionario y registra lo que sea nuevo.
+    Retorna {nombre en output: bloque}."""
+    asignados = {}
+    pendientes = list(bloques)
+
+    def asignar(bloque, fila):
+        asignados[fila['Nombre']] = bloque
+        conocidos = [x for x in fila['Encabezados'].split('|') if x]
+        if normalizar(bloque['encabezado']) not in [normalizar(x) for x in conocidos]:
+            fila['Encabezados'] = '|'.join(conocidos + [bloque['encabezado']])
+        pendientes.remove(bloque)
+
+    def coincide_exacto(bloque, fila):
+        textos = [fila['Nombre']] + fila['Encabezados'].split('|')
+        return normalizar(bloque['encabezado']) in [normalizar(x) for x in textos]
+
+    def coincide_embalse(bloque, fila):
+        tipo, _, embalse, _ = descomponer(bloque['encabezado'])
+        tipo_f, _, embalse_f, _ = descomponer(fila['Nombre'])
+        return tipo == tipo_f == 'Volumen' and se_parecen(embalse, embalse_f)
+
+    def coincide_rio(bloque, fila):
+        tipo, clase, _, rio = descomponer(bloque['encabezado'])
+        tipo_f, clase_f, _, rio_f = descomponer(fila['Nombre'])
+        return tipo == tipo_f and clase == clase_f and se_parecen(rio, rio_f)
+
+    # De la coincidencia más segura a la más flexible
+    for coincide in (coincide_exacto, coincide_embalse, coincide_rio):
+        for bloque in list(pendientes):
+            for fila in dicc:
+                if fila['Nombre'] not in asignados and coincide(bloque, fila):
+                    asignar(bloque, fila)
+                    break
+
+    # Lo que sobra es nuevo
+    for bloque in list(pendientes):
+        ocupados = [f['Nombre'] for f in dicc]
+        nombre = nombre_nuevo(bloque['encabezado'], ocupados)
+        if nombre in ocupados:
+            print(f"[WARN] Encabezado repetido, se omite: {bloque['encabezado']}")
+            continue
+        tipo, clase, _, _ = descomponer(nombre)
+        # Los descargados no formaban parte del output: quedan registrados, pero apagados
+        incluir = 'NO' if clase == 'descargado' else 'SI'
+        fila = {'Tipo': tipo, 'Nombre': nombre, 'Incluir': incluir, 'Encabezados': '', 'Detectado en': periodo}
+        dicc.append(fila)
+        asignar(bloque, fila)
+        if incluir == 'SI':
+            print(f"[NUEVO] {nombre}")
+
+    return asignados
+
+
+def process_river_data(df, bloque, river_name, anio):
+    if anio not in bloque['anios']:
+        print(f"[WARN] Año '{anio}' no encontrado en el bloque de '{river_name}'. "
+              f"Años disponibles: {list(bloque['anios'])}")
+        return None
+
+    datos = df.iloc[bloque['fila_anios'] + 1:, [bloque['col_semana'], bloque['anios'][anio]]]
+    datos = datos.set_axis(['Semana', river_name], axis=1)
+
+    # Solo filas con número de semana válido (evita filas vacías o notas al pie)
+    datos = datos.apply(pd.to_numeric, errors='coerce')
+    datos = datos[datos['Semana'].between(1, 53)].drop_duplicates('Semana')
+    return datos.astype({'Semana': int}).reset_index(drop=True)
+
+
+def merge_river_data(df, anio, bloques, rivers):
+    Total = None
+
+    for river in rivers:
+        if river not in bloques:
+            continue
+
+        df_river = process_river_data(df, bloques[river], river, anio)
+
+        if df_river is None:
+            continue
+
+        if Total is None:
+            Total = df_river.copy()
+        else:
+            Total = pd.merge(Total, df_river, how='outer', on='Semana')
+
+    return Total
+
+
+def main(mes, anio):
+    archivo = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Utilities\BD\Evaluaciones Mensuales\\" + mes + anio + ".xlsx"
+    Ruta_Base = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Utilities\Históricos\11. Caudales y Volumen.xlsx"
+
+    if not os.path.isfile(archivo):
+        print(f"[ERROR INPUT] No se encontró el archivo mensual: {archivo}")
+        return
+
+    try:
+        df_caudal, bloques_caudal = leer_bloques(archivo, 'caudales')
+        df_volumen, bloques_volumen = leer_bloques(archivo, 'volumenes')
+    except Exception as e:
+        print(f"[ERROR INPUT] No se pudo leer {archivo}: {e}")
+        return
+
+    if not bloques_caudal:
+        print(f"[ERROR INPUT] No se encontró la serie de Caudales en {archivo}")
+    if not bloques_volumen:
+        print(f"[ERROR INPUT] No se encontró la serie de Volúmenes en {archivo}")
+
+    dicc = cargar_diccionario()
+    caudales = identificar_bloques(bloques_caudal, dicc, mes + anio)
+    volumenes = identificar_bloques(bloques_volumen, dicc, mes + anio)
+    guardar_diccionario(dicc)
+
+    activos = [f for f in dicc if f['Incluir'].strip().upper() == 'SI']
+    cols_caudal = [f['Nombre'] for f in activos if f['Tipo'] == 'Caudal']
+    cols_volumen = [f['Nombre'] for f in activos if f['Tipo'] == 'Volumen']
+
+    #Caudales naturales
+    Total_Caudal = merge_river_data(df_caudal, anio, caudales, cols_caudal)
+
+    #Volumen util
+    Total_Volumen = merge_river_data(df_volumen, anio, volumenes, cols_volumen)
+
+    rivers_faltantes_caudal = [r for r in cols_caudal if Total_Caudal is None or r not in Total_Caudal.columns]
+    rivers_faltantes_volumen = [r for r in cols_volumen if Total_Volumen is None or r not in Total_Volumen.columns]
+    if rivers_faltantes_caudal:
+        print(f"[RESUMEN] Faltantes en Caudal para {mes}{anio}: {rivers_faltantes_caudal}")
+    if rivers_faltantes_volumen:
+        print(f"[RESUMEN] Faltantes en Volumen para {mes}{anio}: {rivers_faltantes_volumen}")
+
+    if Total_Caudal is None and Total_Volumen is None:
+        print(f"[ERROR] No se encontraron datos ni de caudales ni de volúmenes para {mes}{anio}. No se escribe nada.")
+        return
+
+    elif Total_Caudal is None:
+        print(f"[WARN] Solo se encontraron datos de Volumen para {mes}{anio}.")
+        Junto = Total_Volumen.copy()
+
+    elif Total_Volumen is None:
+        print(f"[WARN] Solo se encontraron datos de Caudal para {mes}{anio}.")
+        Junto = Total_Caudal.copy()
+
+    else:
+        Junto = pd.merge(Total_Caudal, Total_Volumen, how='outer', on='Semana')
+
+    #Todo Junto
+    Junto.insert(0, "Año", anio)
+
+    Junto["Key"] = Junto["Año"].astype(str) + Junto["Semana"].astype(str)
+    Junto.insert(0, "Key1", Junto["Key"])
+
+    try:
+        Junto.to_excel(Ruta_Base)
+        print(f"[OK] Archivo escrito correctamente para {mes}{anio}: {Ruta_Base}")
+    except Exception as e:
+        print(f"[ERROR OUTPUT] No se pudo escribir el archivo de salida para {mes}{anio}: {e}")
+
+
+for i in array_rutas[::1]:
+    m = i[0:2]
+    mes = meses_n[int(m) - 1]
+    anio = i[2::]
+    mes_ = meses_[int(m) - 1]
+    print(mes + ' ' + anio)
+    main(mes, anio)
+#%%
