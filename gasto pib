@@ -1,0 +1,190 @@
+#%%
+# Parameters
+inicio = '102026'
+final = '102026'
+trimestre_gasto = '13'    # usado para 3_gasto_kte_XX.xlsm (nuevo formato INEI)
+trimestre_capital = '11'  # usado para 6_fbkf_kte_XX.xlsm (el enlace de Capital sigue publicándose con el formato anterior)
+#%%
+import os
+import requests
+import pandas as pd
+import numpy as np
+import xlrd
+import datetime
+import time
+import sys
+#%%
+#pip install --upgrade bottleneck
+
+#%% md
+## Descargando los Exceles
+#%%
+from selenium import webdriver
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.chrome.service import Service
+#service = webdriver.ChromeService(executable_path="Z://Mesa de Inversiones//Bottom-Up//Practis//Drivers//chromedriver.exe")
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium import webdriver
+
+chrome_options = Options()
+prefs = {
+    'download.default_directory': r'Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\BD\Gasto y Capital'
+}
+chrome_options.add_experimental_option('prefs', prefs)
+
+service = Service()  # <-- Selenium gestiona el ChromeDriver
+driver = webdriver.Chrome(service=service, options=chrome_options)
+#%%
+chrome_options = webdriver.ChromeOptions()
+prefs = {'download.default_directory' : r'Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\BD\Gasto y Capital'}
+chrome_options.add_experimental_option('prefs', prefs)
+#%%
+# Recordar cambiar el trimestre al final de cada link para actualizar
+# Ojo: Gasto y Capital no siempre comparten el mismo número de trimestre publicado por el INEI
+
+URL_Gasto = 'https://m.inei.gob.pe/media/MenuRecursivo/indices_tematicos/3_gasto_kte_' + trimestre_gasto + '.xlsm'
+
+URL_Capital = 'https://m.inei.gob.pe/media/MenuRecursivo/indices_tematicos/6_fbkf_kte_' + trimestre_capital + '.xlsm'
+#%%
+#driver = webdriver.Chrome(chrome_options)
+driver = webdriver.Chrome(service=service,options=chrome_options)
+driver.get(URL_Gasto)
+time.sleep(1)
+driver.get(URL_Capital)
+time.sleep(1)
+driver.quit()
+#%% md
+### Generando Backup
+#%%
+import os
+import shutil
+
+#Archivo
+source_file = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\Históricos\PBI GASTO.xlsx"
+#landing
+destination_dir = r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\Históricos\Backup"
+
+def copy_file_to_directory(source, des):
+    # Crear el directorio de destino si no existe
+    if not os.path.exists(des):
+        os.makedirs(des)
+    # Extraer el nombre del archivo de la ruta de origen
+    file_name = os.path.basename(source)
+    # Construir la ruta de destino completa
+    dest_file = os.path.join(des, file_name)
+    try:
+        # Copiar el archivo
+        shutil.copyfile(source, dest_file)
+        print(f"Archivo copiado exitosamente.")
+    except Exception as e:
+        print(f"Error al copiar el archivo: {str(e)}")
+
+copy_file_to_directory(source_file, destination_dir)
+#%% md
+## Procesando la Data
+#%%
+ruta_archivos = r'Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\BD\Gasto y Capital\\'
+#%%
+ruta_gasto = os.path.join(ruta_archivos, '3_gasto_kte_' + trimestre_gasto + '.xlsm')
+#%%
+# Gasto = pd.read_excel(ruta_gasto,sheet_name="Cdro2")
+
+try:
+    Gasto = pd.read_excel(ruta_gasto, sheet_name="Cdro2")
+
+except Exception as e:
+
+    print("Aún no se publica la información del trimestre.")
+
+#%%
+print(Gasto)
+#%%
+Gasto=Gasto.dropna(axis=0,how="all").copy()
+Gasto=Gasto.dropna(axis=1,how="all")
+#%%
+print(Gasto)
+#%%
+Gasto_L=Gasto[2:].copy()
+Gasto_L=Gasto_L[:-1].copy()
+Gasto_L.iloc[0,1]="Trimestre"
+Columnas = Gasto_L.iloc[0].tolist()
+Gasto_L=Gasto_L[1:]
+Gasto_L.columns = Columnas
+#%%
+print(Gasto_L)
+#%%
+#Gasto_L["Año / Trimestre"]=Gasto_L["Año / Trimestre"].replace(["I Trimestre","II Trimestre","III Trimestre","IV Trimestre","Trimestre","Trim."], np.nan)
+# (1) Extraer trimestre desde "Año / Trimestre" cuando venga como texto
+Gasto_L["Trimestre_aux"] = (
+    Gasto_L["Año / Trimestre"]
+    .astype(str)
+    .str.extract(r'(I{1,3}|IV)'))
+# (2) Unificar trimestre (nuevo y antiguo formato INEI)
+Gasto_L["Trimestre"] = Gasto_L["Trimestre"].fillna(Gasto_L["Trimestre_aux"])
+Gasto_L.drop(columns="Trimestre_aux", inplace=True)
+
+
+#Gasto_L["Año"] = Gasto_L["Año / Trimestre"]
+#Gasto_L["Año"]=Gasto_L["Año"].ffill()
+#Gasto_L = Gasto_L[~Gasto_L["Año / Trimestre"].apply(lambda x: isinstance(x, float)) | Gasto_L["Año / Trimestre"].isna()]
+
+# (3) Identificar correctamente el AÑO
+Gasto_L["Año"] = Gasto_L["Año / Trimestre"].where(
+    Gasto_L["Año / Trimestre"]
+    .astype(str)
+    .str.fullmatch(r"\d{4}"))
+# Propagar el año hacia abajo
+Gasto_L["Año"] = Gasto_L["Año"].ffill()
+
+# (4) Quedarse SOLO con filas trimestrales reales
+Gasto_L = Gasto_L[Gasto_L["Trimestre"].isin(["I", "II", "III", "IV"])].copy()
+# (5) Crear identificador Año-Trimestre (2013I, 2013II, ...)
+Gasto_L["Año / Trimestre"] = (Gasto_L["Año"].astype(str) + Gasto_L["Trimestre"])
+
+Gasto_L=Gasto_L.dropna(axis=1,how="all").copy()
+Gasto_L=Gasto_L.dropna(axis=0).copy()
+#%%
+ruta_capital = os.path.join(ruta_archivos, '6_fbkf_kte_' + trimestre_capital + '.xlsm')
+#%%
+print(Gasto_L)
+#%%
+Capital = pd.read_excel(ruta_capital,sheet_name="Cdro2")
+#%%
+Capital=Capital.dropna(axis=0,how="all").copy()
+Capital=Capital.dropna(axis=1,how="all")
+#%%
+Capital_L=Capital[3:].copy()
+Capital_L=Capital_L[:-1].copy()
+Capital_L.iloc[0,0]="Año"
+Capital_L.iloc[0,1]="Trimestre"
+Columnas = Capital_L.iloc[0].tolist()
+Capital_L=Capital_L[1:]
+Capital_L.columns = Columnas
+#%%
+Capital_L["Año"]=Capital_L["Año"].replace(["I Trimestre","II Trimestre","III Trimestre","IV Trimestre","Trimestre","Trim."], np.nan)
+Capital_L["Año"]=Capital_L["Año"].ffill()
+Capital_L=Capital_L.dropna(axis=0).copy()
+#%%
+Capital_L["Año"]=Capital_L["Año"].astype(int)
+Capital_L["Año/Trim"]=Capital_L["Año"].astype(str)+Capital_L["Trimestre"]
+#%%
+Gasto_L["Año"]=Gasto_L["Año"].astype(int)
+Gasto_L["Año/Trim"]=Gasto_L["Año"].astype(str)+Gasto_L["Trimestre"]
+#%%
+Gasto_L=Gasto_L.drop(["Trimestre","Año"],axis=1)
+Gasto_F=Gasto_L.set_index("Año/Trim")
+#%%
+Privado=Capital_L[["Año/Trim","Privado"]]
+Privado.set_index("Año/Trim")
+#%%
+print(Gasto_L)
+#%%
+Final=pd.merge(Gasto_F,Privado, how="left", on = "Año/Trim")
+print(Final)
+#%%
+Final.to_excel(r"Z:\Mesa de Inversiones\Bottom-Up\1 Proceso de Inversión Renta Variable\Proyecto Inputs Macro\Complementos BD\Consumo\Históricos\PBI GASTO.xlsx", index= False)
