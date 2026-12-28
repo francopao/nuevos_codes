@@ -1,0 +1,283 @@
+#%%
+# Parameters (MMAAAA)
+inicio = '102026'
+final = '112026'
+
+#%% md
+# Links de descarga
+# Bancos:      https://www.sbs.gob.pe/app/stats_net/stats/EstadisticaBoletinEstadistico.aspx?p=1#
+# Financieras: https://www.sbs.gob.pe/app/stats_net/stats/EstadisticaBoletinEstadistico.aspx?p=2#
+# Cajas:       https://www.sbs.gob.pe/app/stats_net/stats/EstadisticaBoletinEstadistico.aspx?p=3#
+
+#%%
+import datetime
+import os
+import re
+import shutil
+import warnings
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+#%% Rutas
+BASE = r"Z:\Mesa de Inversiones\Bottom-Up\2 Proceso de Inversión Renta Fija\Corporates - Emisiones\Crédito - BU\1. Emisores\1. One pagers\Complementos"
+DESCARGAS = os.path.join(BASE, "Carpeta de Descarga", "9. Morosidad por crédito y modalidad", "descargas_SBS")
+RUTA_DICCIONARIO = os.path.join(BASE, "Diccionario_SBS.xlsx")
+RUTA_BASE = os.path.join(BASE, "Historicos", "9.Morosidad por crédito y modalidad.xlsx")
+DIR_BACKUP = os.path.join(BASE, "Historicos", "Backups")
+HOJA = "Morosidad"
+
+meses = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Setiembre', 'Octubre', 'Noviembre', 'Diciembre']
+meses_ = ['en', 'fe', 'ma', 'ab', 'my', 'jn', 'jl', 'ag', 'se', 'oc', 'no', 'di']
+
+TIPOS = ["Créditos corporativos", "Créditos a grandes empresas", "Créditos a medianas empresas",
+         "Créditos pequeñas empresas", "Créditos a microempresas", "Créditos de consumo",
+         "Créditos hipotecarios para vivienda", "Total Créditos Directos"]
+
+# fuente: (carpeta, prefijo de archivo, Institución en el output, formato)
+# Cajas Rurales se guarda como "Cajas", igual que en la base histórica.
+FUENTES = {
+    "Bancos":        ("Bancos",        "B-2362", "Bancos",      "banca"),
+    "Financieras":   ("Financieras",   "B-3257", "Financieras", "banca"),
+    "Mypes":         ("Mypes",         "C-4234", "Mypes",       "cajas"),
+    "Cajas":         ("Cajas",         "C-1242", "Cajas",       "cajas"),
+    "Cajas Rurales": ("Cajas Rurales", "C-2247", "Cajas",       "rurales"),
+}
+
+
+#%% Lectura y transformación (misma lógica de negocio del script original)
+def ruta_input(fuente, mes_num, anio):
+    carpeta, prefijo = FUENTES[fuente][:2]
+    return os.path.join(DESCARGAS, carpeta, f"{prefijo}-{meses_[mes_num - 1]}{anio}.XLS")
+
+
+def leer_cuadro(archivo, formato, dic):
+    """Lee el archivo SBS y devuelve el cuadro con 'Detallada' y una columna por entidad."""
+    DF = pd.read_excel(archivo, sheet_name=0)
+    renombrar = lambda x: dic.get(x, x)
+
+    if formato == "rurales":
+        for index, row in enumerate(DF.iloc[:, 2]):
+            if not pd.isnull(row):
+                break
+            DF.drop(index, inplace=True)
+        DF.columns = DF.iloc[0, ::]
+        DF.drop(DF.index[0], inplace=True)
+        DF = DF.dropna(axis=1, how="all")
+        DF = DF.dropna(how="all")
+        DF = DF.loc[:, DF.columns[~DF.columns.isna()]]
+    else:
+        col = 1 if formato == "banca" else 2
+        llenas = np.flatnonzero(DF.iloc[:, col].notna().to_numpy())
+        if len(llenas) == 0:
+            raise ValueError("no se encontró la fila de encabezados")
+        fila = int(llenas[0])
+        DF.columns = DF.iloc[fila]
+        DF = DF.drop(fila)
+        if formato == "cajas":
+            DF = DF.dropna(axis=1, how="all")
+
+    DF.rename(columns={DF.columns[0]: "Detallada"}, inplace=True)
+    DF["Detallada"] = DF["Detallada"].map(renombrar)
+    DF = DF.transpose().reset_index()
+
+    if formato == "rurales":
+        DF.columns = DF.iloc[0, ::]
+        DF.drop(DF.index[0], inplace=True)
+        DF["Detallada"] = DF["Detallada"].map(renombrar)
+        DF = DF.transpose().reset_index()
+        DF.columns = DF.iloc[0, ::]
+        DF.drop(DF.index[0], inplace=True)
+    else:
+        DF.rename(columns={DF.columns[0]: "Index"}, inplace=True)
+        DF["Index"] = DF["Index"].map(renombrar)
+        DF = DF.transpose()
+        DF.columns = DF.iloc[0, ::]
+        DF = DF.drop(["Index"])
+    return DF
+
+
+def armar_bloques(DF, formato):
+    """Corta el cuadro por tipo de crédito."""
+    index_ = []
+    for tipo in TIPOS:
+        filas = DF.index[DF["Detallada"].isin([tipo])]
+        if len(filas) == 0:
+            raise ValueError(f"no se encontró la fila '{tipo}' (revisar archivo o Diccionario_SBS)")
+        index_.append(filas[0])
+
+    filas_por_bloque = 10 if formato == "cajas" else 8
+    salida = pd.DataFrame()
+    for i in range(len(index_) - 1):
+        df = DF.loc[index_[i]:index_[i + 1]]
+        if formato == "banca":
+            df = df.dropna(subset=[df.columns[1]])
+        df = df.copy()
+        df.insert(0, 'Tipo', TIPOS[i])
+        n = 4 if TIPOS[i] == "Créditos hipotecarios para vivienda" else filas_por_bloque
+        salida = pd.concat([salida, df.iloc[:n]]).sort_index(ignore_index=True)
+
+    if formato != "banca":
+        if formato == "rurales":
+            salida = salida.loc[:, salida.columns.notna()]
+        salida.iloc[:, 2:] = salida.iloc[:, 2:].fillna(0)
+        salida = salida.dropna()
+
+    last_df = DF.loc[index_[-1]:]
+    last_df = last_df.dropna(subset=[last_df.columns[1]])
+    if formato == "rurales":
+        last_df = last_df.dropna(axis=1, how="all")
+    last_df = last_df.copy()
+    last_df.insert(0, 'Tipo', TIPOS[-1])
+    salida = pd.concat([salida, last_df]).sort_index(ignore_index=True)
+
+    salida.loc[salida['Detallada'].isin(TIPOS), 'Detallada'] = "Total"
+    return salida
+
+
+def procesar_fuente(fuente, archivo, fecha, dic):
+    institucion, formato = FUENTES[fuente][2:]
+    cuadro = armar_bloques(leer_cuadro(archivo, formato, dic), formato)
+    partes = []
+    for nombre in cuadro.columns[2:]:
+        DF_1 = cuadro[["Tipo", "Detallada"]].copy()
+        DF_1.insert(0, 'Nombre', nombre)
+        DF_1.insert(0, 'Moneda', "MN")
+        DF_1.insert(0, 'Institución', institucion)
+        DF_1.insert(1, 'Estructura', "Morosidad")
+        DF_1.insert(6, fecha, cuadro[nombre])
+        partes.append(DF_1)
+    if not partes:
+        raise ValueError("el archivo no tiene columnas de entidades")
+    return pd.concat(partes)
+
+
+#%% Actualización de la base (en memoria)
+def actualizar_base(base, partes, fecha):
+    """Agrega keys nuevas y escribe solo los valores leídos; lo demás queda intacto."""
+    total = pd.concat(partes)
+    total.insert(0, "key", total["Institución"] + total["Estructura"] + total["Moneda"]
+                 + total["Nombre"] + total["Tipo"] + total["Detallada"])
+    total = total.dropna(subset=["key"]).drop_duplicates(subset="key", keep="last")
+
+    altas = total[~total["key"].isin(base["key"])].sort_index(ignore_index=True)
+    base = pd.concat([base, altas], ignore_index=True)
+
+    valores = total.set_index("key")[fecha]
+    nueva = base["key"].map(valores)
+    if fecha in base.columns:
+        # Una fuente sin archivo NO borra lo cargado en una corrida anterior
+        nueva = nueva.where(base["key"].isin(valores.index), base[fecha])
+    base[fecha] = nueva
+    return base
+
+
+#%% Reportes
+def generar_periodos(inicio, final):
+    actual = datetime.datetime(int(inicio[2:]), int(inicio[:2]), 1)
+    fin = datetime.datetime(int(final[2:]), int(final[:2]), 1)
+    if actual > fin:
+        raise ValueError(f"'inicio' ({inicio}) es posterior a 'final' ({final})")
+    periodos = []
+    while actual <= fin:
+        periodos.append(actual)
+        actual = datetime.datetime(actual.year + actual.month // 12, actual.month % 12 + 1, 1)
+    return periodos
+
+
+def ultimo_archivo(fuente):
+    carpeta, prefijo = FUENTES[fuente][:2]
+    ruta = os.path.join(DESCARGAS, carpeta)
+    if not os.path.isdir(ruta):
+        return "carpeta no encontrada"
+    patron = re.compile(rf"^{prefijo}-({'|'.join(meses_)})(\d{{4}})\.xls$", re.IGNORECASE)
+    fechas = [(int(m.group(2)), meses_.index(m.group(1).lower()) + 1)
+              for m in map(patron.match, os.listdir(ruta)) if m]
+    if not fechas:
+        return "sin archivos"
+    anio, mes = max(fechas)
+    return f"{meses[mes - 1]} {anio}"
+
+
+def reportar(base, periodos):
+    print("\n=== ÚLTIMO ARCHIVO INPUT POR FUENTE ===")
+    for fuente in FUENTES:
+        print(f"  {fuente:<14}: {ultimo_archivo(fuente)}")
+
+    fechas = sorted(c for c in base.columns if isinstance(c, datetime.datetime))
+    print("\n=== ÚLTIMA FECHA CON DATA EN EL EXCEL ===")
+    print("  (en el Excel, Cajas incluye Municipales y Rurales)")
+    for inst, grupo in base.groupby("Institución", sort=False):
+        con_data = [f for f in fechas if grupo[f].notna().any()]
+        print(f"  {inst:<14}: {con_data[-1]:%d/%m/%Y}" if con_data else f"  {inst:<14}: sin data")
+
+    # Alerta: meses que son copia del anterior (el script antiguo rellenaba con el mes previo)
+    for anterior, fecha in zip(fechas, fechas[1:]):
+        if fecha not in periodos and fecha not in fechas[-3:]:
+            continue
+        for inst, grupo in base.groupby("Institución", sort=False):
+            a = pd.to_numeric(grupo[anterior], errors="coerce")
+            b = pd.to_numeric(grupo[fecha], errors="coerce")
+            ambos = a.notna() & b.notna() & ((a != 0) | (b != 0))
+            if ambos.sum() >= 5 and np.isclose(a[ambos], b[ambos]).mean() > 0.95:
+                print(f"  REVISAR: {inst} {fecha:%m/%Y} es casi idéntico a {anterior:%m/%Y} (posible duplicado)")
+
+
+#%% Ejecución
+def main():
+    periodos = generar_periodos(inicio, final)
+
+    df_ren = pd.read_excel(RUTA_DICCIONARIO, sheet_name='Morosidad Crédito Modalidad')
+    dic = df_ren.set_index("Nombre_Antiguo")["Nombre_Nuevo"].to_dict()
+    base = pd.read_excel(RUTA_BASE, sheet_name=HOJA)
+
+    cargados, omitidos = [], []
+    for fecha in periodos:
+        etiqueta = f"{meses[fecha.month - 1]} {fecha.year}"
+        print(f"\n{etiqueta}")
+        partes, fuentes_ok = [], []
+        for fuente in FUENTES:
+            archivo = ruta_input(fuente, fecha.month, fecha.year)
+            if not os.path.isfile(archivo):
+                print(f"  [--] {fuente}: sin archivo ({os.path.basename(archivo)}), se omite")
+                omitidos.append(f"{fuente} {etiqueta}: sin archivo")
+                continue
+            try:
+                partes.append(procesar_fuente(fuente, archivo, fecha, dic))
+                fuentes_ok.append(fuente)
+                print(f"  [OK] {fuente}")
+            except Exception as e:
+                print(f"  [ERROR] {fuente}: {type(e).__name__}: {e}")
+                omitidos.append(f"{fuente} {etiqueta}: error al leer ({e})")
+        if partes:  # sin ninguna fuente no se crea una columna vacía
+            base = actualizar_base(base, partes, fecha)
+            cargados += [f"{f} {etiqueta}" for f in fuentes_ok]
+
+    if cargados:
+        try:
+            os.makedirs(DIR_BACKUP, exist_ok=True)
+            shutil.copyfile(RUTA_BASE, os.path.join(DIR_BACKUP, os.path.basename(RUTA_BASE)))
+            print("\nBackup creado.")
+        except OSError as e:
+            print(f"\nNo se pudo crear el backup: {e}")
+        try:
+            with pd.ExcelWriter(RUTA_BASE, mode="a", engine="openpyxl", if_sheet_exists='replace') as writer:
+                base.to_excel(writer, sheet_name=HOJA, index=False)
+        except PermissionError:
+            print("\nNO SE GUARDÓ: cierra el Excel histórico y vuelve a ejecutar.")
+            return
+        print(f"Excel actualizado con {len(cargados)} cargas fuente-mes.")
+    else:
+        print("\nNo se leyó ningún archivo: el Excel no se modificó.")
+
+    if omitidos:
+        print("\n=== PENDIENTES ===")
+        for o in omitidos:
+            print(f"  - {o}")
+    reportar(base, periodos)
+
+
+#%%
+main()
